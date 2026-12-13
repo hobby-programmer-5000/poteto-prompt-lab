@@ -1,0 +1,1155 @@
+diff --git a/README.md b/README.md
+index c932615..bf99b5c 100644
+--- a/README.md
++++ b/README.md
+@@ -9,11 +9,64 @@ pytest -q
+ ```
+ 
+ ## Public API
+-- `ledgerqueue.store.JobStore(db_path)`
++- `ledgerqueue.store.JobStore(db_path=":memory:", lease_seconds=60.0, busy_timeout=10.0)`
+   - `enqueue(payload, webhook_url, idempotency_key=None, max_attempts=3)` -> `job_id`
+-  - `claim_next(worker_id)` -> `Job | None`
+-  - `complete(job_id, ...)`
+-  - `fail(job_id, error, ...)`
++  - `claim_next(worker_id, lease_seconds=None)` -> `Job | None`
++  - `heartbeat(job_id, lease_token, lease_seconds=None)` -> `bool`
++  - `complete(job_id, worker_id=None, lease_token=None)` -> `bool`
++  - `fail(job_id, error, retry_delay=0.05, worker_id=None, lease_token=None)` -> `bool`
+   - `get_job(job_id)` -> `Job | None`
+-- `ledgerqueue.dispatcher.Dispatcher(store, deliver_fn, worker_id="worker-1")`
++  - `close()` (the store is also a context manager)
++- `ledgerqueue.dispatcher.Dispatcher(store, deliver_fn, worker_id="worker-1", lease_seconds=None)`
+   - `process_one()` -> `bool`
++
++## Job lifecycle
++
++```
++pending -> running -> completed
++              |  \-> dead_letter        (attempts used up)
++              \----> retrying -> running
++```
++
++- Only a `running` job can be completed or failed; `completed` and `dead_letter`
++  are final. A rejected call returns `False` and changes nothing.
++- A claim is a lease. When it expires, the next `claim_next` retries the job, or
++  dead-letters it if its attempts are used up.
++- `Dispatcher` renews the lease while `deliver_fn` runs, so **`deliver_fn` must
++  set its own network timeout**.
++- Jobs are claimed in the order they became due.
++
++## Calling the store directly
++
++If you use `claim_next` without `Dispatcher`:
++
++- pass `lease_token=job.lease_token` to `complete` / `fail`. Without it, a worker
++  whose lease was taken over can still change the newer claim;
++- call `heartbeat` for work that may outlast `lease_seconds`.
++
++## Delivery guarantees
++
++Delivery is **at-least-once**, not exactly-once: a worker can die after the
++receiver accepted a webhook but before the job was recorded as completed. Send
++`job.delivery_key` with each request and have the receiver discard repeats:
++
++```python
++def deliver(job):
++    requests.post(
++        job.webhook_url,
++        json=job.payload,
++        headers={"Idempotency-Key": job.delivery_key},
++        timeout=10,
++    ).raise_for_status()
++```
++
++`enqueue` with a non-empty `idempotency_key` returns the existing job id for the
++same `(webhook_url, idempotency_key)`, in any status. The first payload wins.
++
++## Operations
++
++- **Upgrading: stop all old workers before starting new ones.** Old code still
++  claims non-atomically and ignores leases. The schema upgrades automatically.
++  Jobs left `running` are recovered once `lease_seconds` has passed since their
++  last update. Duplicate jobs already queued are not removed.
++- The database uses WAL mode, so it must be on a local disk, not a network share.
+diff --git a/ledgerqueue/dispatcher.py b/ledgerqueue/dispatcher.py
+index f36a5bc..06c532c 100644
+--- a/ledgerqueue/dispatcher.py
++++ b/ledgerqueue/dispatcher.py
+@@ -1,27 +1,89 @@
+-from typing import Callable
++import logging
++import threading
++from contextlib import contextmanager
++from typing import Callable, Iterator, Optional
+ 
+ from .models import Job
+ from .store import JobStore
+ 
++logger = logging.getLogger(__name__)
++
+ 
+ class Dispatcher:
++    """Claims jobs and delivers them, renewing the lease while delivery runs.
++
++    ``deliver_fn`` must enforce its own network timeout: the lease is renewed
++    for as long as it is running, so a call that hangs is never taken over.
++
++    Delivery is at-least-once (a worker can die after the receiver accepted the
++    request but before the job was marked completed). ``deliver_fn`` should send
++    ``job.delivery_key`` to the receiver, e.g. as an ``Idempotency-Key`` header,
++    so that the receiver can discard repeats.
++    """
++
+     def __init__(
+         self,
+         store: JobStore,
+         deliver_fn: Callable[[Job], None],
+         worker_id: str = "worker-1",
++        lease_seconds: Optional[float] = None,
+     ) -> None:
+         self.store = store
+         self.deliver_fn = deliver_fn
+         self.worker_id = worker_id
++        self.lease_seconds = lease_seconds
+ 
+     def process_one(self) -> bool:
+-        job = self.store.claim_next(self.worker_id)
++        job = self.store.claim_next(self.worker_id, lease_seconds=self.lease_seconds)
+         if job is None:
+             return False
+-        try:
+-            self.deliver_fn(job)
+-            self.store.complete(job.id)
+-        except Exception as exc:
+-            self.store.fail(job.id, str(exc))
++
++        error: Optional[Exception] = None
++        with self._keep_leased(job):
++            try:
++                self.deliver_fn(job)
++            except Exception as exc:
++                error = exc
++
++        # Recorded outside the try above: a database error while saving a
++        # successful delivery must not be mistaken for a failed delivery.
++        if error is None:
++            recorded = self.store.complete(job.id, lease_token=job.lease_token)
++        else:
++            recorded = self.store.fail(
++                job.id, str(error), lease_token=job.lease_token
++            )
++        if not recorded:
++            logger.warning(
++                "lost the lease on job %s; its result (%s) was discarded",
++                job.id,
++                "delivered" if error is None else "failed",
++            )
+         return True
++
++    @contextmanager
++    def _keep_leased(self, job: Job) -> Iterator[None]:
++        lease = (
++            self.store.lease_seconds
++            if self.lease_seconds is None
++            else self.lease_seconds
++        )
++        done = threading.Event()
++
++        def beat() -> None:
++            while not done.wait(lease / 3):
++                try:
++                    if not self.store.heartbeat(job.id, job.lease_token, lease):
++                        return
++                except Exception:
++                    logger.exception("heartbeat failed for job %s", job.id)
++
++        thread = threading.Thread(
++            target=beat, name=f"heartbeat-{job.id}", daemon=True
++        )
++        thread.start()
++        try:
++            yield
++        finally:
++            done.set()
++            thread.join()
+diff --git a/ledgerqueue/models.py b/ledgerqueue/models.py
+index e578fa7..48e5209 100644
+--- a/ledgerqueue/models.py
++++ b/ledgerqueue/models.py
+@@ -16,3 +16,10 @@ class Job:
+     available_at: float = 0.0
+     created_at: float = 0.0
+     updated_at: float = 0.0
++    lease_token: Optional[str] = None
++    lease_expires_at: Optional[float] = None
++
++    @property
++    def delivery_key(self) -> str:
++        """Stable across retries; send it so the receiver can drop repeats."""
++        return self.idempotency_key or self.id
+diff --git a/ledgerqueue/store.py b/ledgerqueue/store.py
+index 0781a99..baccb62 100644
+--- a/ledgerqueue/store.py
++++ b/ledgerqueue/store.py
+@@ -1,43 +1,232 @@
+ import json
++import logging
++import os
+ import sqlite3
++import threading
+ import time
+ import uuid
+-from typing import Any, Optional
++import weakref
++from contextlib import contextmanager
++from typing import Any, Iterator, Optional
+ 
+ from .models import Job
+ 
++logger = logging.getLogger(__name__)
++
++DEFAULT_LEASE_SECONDS = 60.0
++DEFAULT_BUSY_TIMEOUT = 10.0
++
++_LEASE_EXPIRED_ERROR = "lease expired: worker did not report a result"
++
++# Must match the partial index predicates verbatim, or SQLite will not use them.
++_CLAIMABLE = "status IN ('pending', 'retrying')"
++_RUNNING = "status = 'running'"
++
++# Connections inherited through fork() must be neither used nor closed by the
++# child, so they are parked here to keep them from being garbage collected.
++_inherited_connections: list[sqlite3.Connection] = []
++
++
++def _close_all(connections: list[sqlite3.Connection], pid: int) -> None:
++    if os.getpid() != pid:
++        _inherited_connections.extend(connections)
++    else:
++        for conn in connections:
++            conn.close()
++    connections.clear()
++
+ 
+ class JobStore:
+-    def __init__(self, db_path: str = ":memory:") -> None:
++    """SQLite-backed job queue, safe for concurrent threads and processes.
++
++    A claimed job is leased to its claimer for ``lease_seconds``. If the lease
++    expires before ``complete``/``fail``/``heartbeat`` is called, a later
++    ``claim_next`` recovers the job: it is retried, or dead-lettered once
++    ``max_attempts`` is used up. Delivery is therefore at-least-once.
++
++    Connections are reused between calls. ``close()`` (or using the store as a
++    context manager) releases the database file.
++    """
++
++    def __init__(
++        self,
++        db_path: str = ":memory:",
++        lease_seconds: float = DEFAULT_LEASE_SECONDS,
++        busy_timeout: float = DEFAULT_BUSY_TIMEOUT,
++    ) -> None:
++        if lease_seconds <= 0:
++            raise ValueError("lease_seconds must be positive")
+         self.db_path = db_path
++        self.lease_seconds = lease_seconds
++        self.busy_timeout = busy_timeout
++        # An in-memory database lives only as long as its connection, so it
++        # needs one shared connection, serialized by a lock.
++        self._memory_conn: Optional[sqlite3.Connection] = None
++        self._memory_lock = threading.RLock()
++        if db_path in (":memory:", ""):
++            self._memory_conn = self._connect()
++            weakref.finalize(self, self._memory_conn.close)
++        self._reset_pool()
+         self._init_db()
+ 
++    def _reset_pool(self) -> None:
++        self._pid = os.getpid()
++        self._idle: list[sqlite3.Connection] = []
++        self._pool_lock = threading.Lock()
++        self._write_lock = threading.Lock()
++        self._finalizer = weakref.finalize(self, _close_all, self._idle, self._pid)
++
++    def close(self) -> None:
++        """Close pooled connections. A file-backed store reopens on next use."""
++        if os.getpid() != self._pid:
++            self._reset_pool()
++        with self._pool_lock:
++            _close_all(self._idle, self._pid)
++        if self._memory_conn is not None:
++            with self._memory_lock:
++                self._memory_conn.close()
++
++    def __enter__(self) -> "JobStore":
++        return self
++
++    def __exit__(self, *exc_info: object) -> None:
++        self.close()
++
+     def _connect(self) -> sqlite3.Connection:
+-        conn = sqlite3.connect(self.db_path, timeout=0.5)
++        # isolation_level=None: transactions are opened explicitly in _write().
++        conn = sqlite3.connect(
++            self.db_path,
++            timeout=self.busy_timeout,
++            isolation_level=None,
++            check_same_thread=False,
++        )
+         conn.row_factory = sqlite3.Row
+         return conn
+ 
++    @contextmanager
++    def _connection(self) -> Iterator[sqlite3.Connection]:
++        if self._memory_conn is not None:
++            with self._memory_lock:
++                yield self._memory_conn
++            return
++        if os.getpid() != self._pid:
++            self._reset_pool()  # forked: leave the parent's connections alone
++        with self._pool_lock:
++            conn = self._idle.pop() if self._idle else None
++        if conn is None:
++            conn = self._connect()
++        try:
++            yield conn
++        except BaseException:
++            conn.close()  # do not reuse a connection in an unknown state
++            raise
++        with self._pool_lock:
++            self._idle.append(conn)
++
++    @contextmanager
++    def _write(self, conn: sqlite3.Connection) -> Iterator[None]:
++        # IMMEDIATE takes the write lock up front, so everything read inside the
++        # transaction stays true until commit. A deferred transaction would let
++        # two workers read the same row before either one writes.
++        # Threads sharing this store queue on a lock, which wakes them promptly.
++        # SQLite's busy handler (sleep and retry) can starve a waiter, so it is
++        # left to arbitrate only between processes and separate stores.
++        with self._write_lock:
++            conn.execute("BEGIN IMMEDIATE")
++            try:
++                yield
++                conn.execute("COMMIT")
++            except BaseException:
++                if conn.in_transaction:
++                    conn.execute("ROLLBACK")
++                raise
++
++    def _enable_wal(self, conn: sqlite3.Connection) -> None:
++        # Changing journal mode can report "locked" without invoking the busy
++        # handler when several processes start at once, so retry by hand.
++        deadline = time.monotonic() + self.busy_timeout
++        while True:
++            try:
++                conn.execute("PRAGMA journal_mode=WAL")
++                return
++            except sqlite3.OperationalError as exc:
++                if "locked" not in str(exc) or time.monotonic() >= deadline:
++                    raise
++                time.sleep(0.01)
++
+     def _init_db(self) -> None:
+-        with self._connect() as conn:
++        with self._connection() as conn:
++            if self._memory_conn is None:
++                self._enable_wal(conn)
++            with self._write(conn):
++                self._migrate(conn)
++
++    def _migrate(self, conn: sqlite3.Connection) -> None:
++        """Create the schema, or upgrade a database from an earlier version."""
++        conn.execute(
++            """
++            CREATE TABLE IF NOT EXISTS jobs (
++                id TEXT PRIMARY KEY,
++                payload TEXT NOT NULL,
++                webhook_url TEXT NOT NULL,
++                status TEXT NOT NULL,
++                attempts INTEGER NOT NULL DEFAULT 0,
++                max_attempts INTEGER NOT NULL DEFAULT 3,
++                worker_id TEXT,
++                idempotency_key TEXT,
++                last_error TEXT,
++                available_at REAL NOT NULL,
++                created_at REAL NOT NULL,
++                updated_at REAL NOT NULL,
++                lease_token TEXT,
++                lease_expires_at REAL
++            )
++            """
++        )
++        columns = {row["name"] for row in conn.execute("PRAGMA table_info(jobs)")}
++        if "lease_token" not in columns:
++            conn.execute("ALTER TABLE jobs ADD COLUMN lease_token TEXT")
++        if "lease_expires_at" not in columns:
++            conn.execute("ALTER TABLE jobs ADD COLUMN lease_expires_at REAL")
++
++        conn.execute(
++            f"""
++            CREATE INDEX IF NOT EXISTS jobs_claimable
++            ON jobs (available_at, created_at) WHERE {_CLAIMABLE}
++            """
++        )
++        conn.execute(
++            f"""
++            CREATE INDEX IF NOT EXISTS jobs_running
++            ON jobs (lease_expires_at) WHERE {_RUNNING}
++            """
++        )
++
++        # Deduplication lives in its own table so that a legacy database which
++        # already holds duplicate keys upgrades without rewriting any job.
++        has_keys = conn.execute(
++            "SELECT 1 FROM sqlite_master "
++            "WHERE type = 'table' AND name = 'idempotency_keys'"
++        ).fetchone()
++        if has_keys is None:
+             conn.execute(
+                 """
+-                CREATE TABLE IF NOT EXISTS jobs (
+-                    id TEXT PRIMARY KEY,
+-                    payload TEXT NOT NULL,
++                CREATE TABLE idempotency_keys (
+                     webhook_url TEXT NOT NULL,
+-                    status TEXT NOT NULL,
+-                    attempts INTEGER NOT NULL DEFAULT 0,
+-                    max_attempts INTEGER NOT NULL DEFAULT 3,
+-                    worker_id TEXT,
+-                    idempotency_key TEXT,
+-                    last_error TEXT,
+-                    available_at REAL NOT NULL,
+-                    created_at REAL NOT NULL,
+-                    updated_at REAL NOT NULL
++                    idempotency_key TEXT NOT NULL,
++                    job_id TEXT NOT NULL,
++                    PRIMARY KEY (webhook_url, idempotency_key)
+                 )
+                 """
+             )
+-            conn.commit()
++            conn.execute(
++                """
++                INSERT OR IGNORE INTO idempotency_keys
++                SELECT webhook_url, idempotency_key, id FROM jobs
++                WHERE idempotency_key IS NOT NULL AND idempotency_key != ''
++                ORDER BY created_at ASC
++                """
++            )
+ 
+     def _row_to_job(self, row: sqlite3.Row) -> Job:
+         return Job(
+@@ -53,6 +242,8 @@ class JobStore:
+             available_at=row["available_at"],
+             created_at=row["created_at"],
+             updated_at=row["updated_at"],
++            lease_token=row["lease_token"],
++            lease_expires_at=row["lease_expires_at"],
+         )
+ 
+     def enqueue(
+@@ -62,9 +253,38 @@ class JobStore:
+         idempotency_key: Optional[str] = None,
+         max_attempts: int = 3,
+     ) -> str:
+-        now = time.time()
++        """Add a job and return its id.
++
++        With a non-empty ``idempotency_key``, a repeat call for the same
++        ``webhook_url`` and key adds nothing and returns the original job id,
++        whatever that job's status. The first payload wins.
++        """
+         job_id = str(uuid.uuid4())
+-        with self._connect() as conn:
++        encoded = json.dumps(payload)
++        with self._connection() as conn, self._write(conn):
++            now = time.time()
++            if idempotency_key:
++                existing = conn.execute(
++                    """
++                    SELECT k.job_id, j.payload FROM idempotency_keys AS k
++                    JOIN jobs AS j ON j.id = k.job_id
++                    WHERE k.webhook_url = ? AND k.idempotency_key = ?
++                    """,
++                    (webhook_url, idempotency_key),
++                ).fetchone()
++                if existing is not None:
++                    if json.loads(existing["payload"]) != json.loads(encoded):
++                        logger.warning(
++                            "enqueue reused an idempotency key with a different "
++                            "payload; keeping job %s",
++                            existing["job_id"],
++                        )
++                    return existing["job_id"]
++                # REPLACE: overwrites a mapping whose job row has been purged.
++                conn.execute(
++                    "INSERT OR REPLACE INTO idempotency_keys VALUES (?, ?, ?)",
++                    (webhook_url, idempotency_key, job_id),
++                )
+             conn.execute(
+                 """
+                 INSERT INTO jobs (
+@@ -75,7 +295,7 @@ class JobStore:
+                 """,
+                 (
+                     job_id,
+-                    json.dumps(payload),
++                    encoded,
+                     webhook_url,
+                     max_attempts,
+                     idempotency_key,
+@@ -84,67 +304,174 @@ class JobStore:
+                     now,
+                 ),
+             )
+-            conn.commit()
+         return job_id
+ 
+-    def claim_next(self, worker_id: str) -> Optional[Job]:
+-        now = time.time()
+-        # HACK: sleep briefly to avoid sqlite lock contention when multiple workers poll
+-        time.sleep(0.015)
+-        with self._connect() as conn:
+-            row = conn.execute(
+-                """
+-                SELECT * FROM jobs
+-                WHERE status IN ('pending', 'retrying')
+-                  AND available_at <= ?
+-                ORDER BY created_at ASC
+-                LIMIT 1
+-                """,
+-                (now,),
+-            ).fetchone()
+-            if row is None:
++    def claim_next(
++        self, worker_id: str, lease_seconds: Optional[float] = None
++    ) -> Optional[Job]:
++        """Atomically lease the job that has been due the longest, if any.
++
++        Also recovers jobs whose lease has expired.
++        """
++        lease = self.lease_seconds if lease_seconds is None else lease_seconds
++        if lease <= 0:
++            raise ValueError("lease_seconds must be positive")
++        with self._connection() as conn:
++            # Read-only check first, so idle polling never takes the write lock.
++            if not self._has_work(conn, time.time()):
+                 return None
++            with self._write(conn):
++                # Read the clock after the lock wait, so the lease is full length.
++                now = time.time()
++                self._recover_expired(conn, now)
++                row = conn.execute(
++                    f"""
++                    SELECT id FROM jobs
++                    WHERE {_CLAIMABLE} AND available_at <= ?
++                    ORDER BY available_at ASC, created_at ASC
++                    LIMIT 1
++                    """,
++                    (now,),
++                ).fetchone()
++                if row is None:
++                    return None
++                conn.execute(
++                    """
++                    UPDATE jobs
++                    SET status = 'running',
++                        worker_id = ?,
++                        attempts = attempts + 1,
++                        lease_token = ?,
++                        lease_expires_at = ?,
++                        updated_at = ?
++                    WHERE id = ?
++                    """,
++                    (worker_id, uuid.uuid4().hex, now + lease, now, row["id"]),
++                )
++                claimed = conn.execute(
++                    "SELECT * FROM jobs WHERE id = ?", (row["id"],)
++                ).fetchone()
++                return self._row_to_job(claimed)
++
++    def _has_work(self, conn: sqlite3.Connection, now: float) -> bool:
++        due = conn.execute(
++            f"SELECT 1 FROM jobs WHERE {_CLAIMABLE} AND available_at <= ? LIMIT 1",
++            (now,),
++        ).fetchone()
++        if due is not None:
++            return True
++        # A running row without a lease was written by the previous version;
++        # treat it as leased from its last update.
++        expired = conn.execute(
++            f"""
++            SELECT 1 FROM jobs
++            WHERE {_RUNNING}
++              AND COALESCE(lease_expires_at, updated_at + ?) <= ?
++            LIMIT 1
++            """,
++            (self.lease_seconds, now),
++        ).fetchone()
++        return expired is not None
++
++    def _recover_expired(self, conn: sqlite3.Connection, now: float) -> None:
++        conn.execute(
++            f"""
++            UPDATE jobs
++            SET status = CASE WHEN attempts >= max_attempts
++                              THEN 'dead_letter' ELSE 'retrying' END,
++                last_error = ?,
++                available_at = ?,
++                worker_id = NULL,
++                lease_token = NULL,
++                lease_expires_at = NULL,
++                updated_at = ?
++            WHERE {_RUNNING}
++              AND COALESCE(lease_expires_at, updated_at + ?) <= ?
++            """,
++            (_LEASE_EXPIRED_ERROR, now, now, self.lease_seconds, now),
++        )
++
++    def _owned_row(
++        self,
++        conn: sqlite3.Connection,
++        job_id: str,
++        worker_id: Optional[str],
++        lease_token: Optional[str],
++    ) -> Optional[sqlite3.Row]:
++        """Return the job if it is running and matches the caller's claim."""
++        row = conn.execute("SELECT * FROM jobs WHERE id = ?", (job_id,)).fetchone()
++        if row is None or row["status"] != "running":
++            return None
++        if worker_id is not None and row["worker_id"] != worker_id:
++            return None
++        if lease_token is not None and row["lease_token"] != lease_token:
++            return None
++        return row
+ 
+-            job_id = row["id"]
++    def heartbeat(
++        self,
++        job_id: str,
++        lease_token: str,
++        lease_seconds: Optional[float] = None,
++    ) -> bool:
++        """Extend a lease. False means the claim is no longer yours."""
++        lease = self.lease_seconds if lease_seconds is None else lease_seconds
++        with self._connection() as conn, self._write(conn):
++            now = time.time()
++            if self._owned_row(conn, job_id, None, lease_token) is None:
++                return False
+             conn.execute(
+-                """
+-                UPDATE jobs
+-                SET status = 'running',
+-                    worker_id = ?,
+-                    attempts = attempts + 1,
+-                    updated_at = ?
+-                WHERE id = ?
+-                """,
+-                (worker_id, now, job_id),
++                "UPDATE jobs SET lease_expires_at = ?, updated_at = ? WHERE id = ?",
++                (now + lease, now, job_id),
+             )
+-            conn.commit()
+-            updated = conn.execute(
+-                "SELECT * FROM jobs WHERE id = ?", (job_id,)
+-            ).fetchone()
+-            return self._row_to_job(updated)
++            return True
+ 
+-    def complete(self, job_id: str) -> None:
+-        now = time.time()
+-        with self._connect() as conn:
++    def complete(
++        self,
++        job_id: str,
++        worker_id: Optional[str] = None,
++        lease_token: Optional[str] = None,
++    ) -> bool:
++        """Mark a running job completed. Returns False if nothing changed.
++
++        Pass the claimed job's ``lease_token`` so that a worker whose lease was
++        taken over cannot affect the new claim. Without it, the only check is
++        that the job is running.
++        """
++        with self._connection() as conn, self._write(conn):
++            now = time.time()
++            if self._owned_row(conn, job_id, worker_id, lease_token) is None:
++                return False
+             conn.execute(
+                 """
+                 UPDATE jobs
+                 SET status = 'completed',
++                    lease_token = NULL,
++                    lease_expires_at = NULL,
+                     updated_at = ?
+                 WHERE id = ?
+                 """,
+                 (now, job_id),
+             )
+-            conn.commit()
++            return True
+ 
+-    def fail(self, job_id: str, error: str, retry_delay: float = 0.05) -> None:
+-        now = time.time()
+-        with self._connect() as conn:
+-            row = conn.execute(
+-                "SELECT attempts, max_attempts FROM jobs WHERE id = ?", (job_id,)
+-            ).fetchone()
++    def fail(
++        self,
++        job_id: str,
++        error: str,
++        retry_delay: float = 0.05,
++        worker_id: Optional[str] = None,
++        lease_token: Optional[str] = None,
++    ) -> bool:
++        """Retry or dead-letter a running job. Returns False if nothing changed.
++
++        ``worker_id`` and ``lease_token`` behave as in ``complete``.
++        """
++        with self._connection() as conn, self._write(conn):
++            now = time.time()
++            row = self._owned_row(conn, job_id, worker_id, lease_token)
+             if row is None:
+-                return
++                return False
+             if row["attempts"] >= row["max_attempts"]:
+                 new_status = "dead_letter"
+                 avail = now
+@@ -158,15 +485,17 @@ class JobStore:
+                     last_error = ?,
+                     available_at = ?,
+                     worker_id = NULL,
++                    lease_token = NULL,
++                    lease_expires_at = NULL,
+                     updated_at = ?
+                 WHERE id = ?
+                 """,
+                 (new_status, error, avail, now, job_id),
+             )
+-            conn.commit()
++            return True
+ 
+     def get_job(self, job_id: str) -> Optional[Job]:
+-        with self._connect() as conn:
++        with self._connection() as conn:
+             row = conn.execute(
+                 "SELECT * FROM jobs WHERE id = ?", (job_id,)
+             ).fetchone()
+diff --git a/tests/test_reliability.py b/tests/test_reliability.py
+new file mode 100644
+index 0000000..cd05999
+--- /dev/null
++++ b/tests/test_reliability.py
+@@ -0,0 +1,408 @@
++import sqlite3
++import subprocess
++import sys
++import threading
++import time
++from collections import Counter
++from pathlib import Path
++
++import pytest
++
++from ledgerqueue import Dispatcher, JobStore
++
++ROOT = Path(__file__).resolve().parents[1]
++URL = "https://example.test/hook"
++
++
++@pytest.fixture
++def db(tmp_path: Path) -> str:
++    return str(tmp_path / "jobs.db")
++
++
++def run_threads(count, target) -> None:
++    errors = []
++    barrier = threading.Barrier(count)
++
++    def wrapped(n):
++        try:
++            barrier.wait()
++            target(n)
++        except BaseException as exc:
++            errors.append(exc)
++
++    threads = [threading.Thread(target=wrapped, args=(n,)) for n in range(count)]
++    for t in threads:
++        t.start()
++    for t in threads:
++        t.join()
++    assert errors == []
++
++
++def expire(db: str, job_id: str) -> None:
++    conn = sqlite3.connect(db)
++    with conn:
++        conn.execute("UPDATE jobs SET lease_expires_at = 0 WHERE id = ?", (job_id,))
++    conn.close()
++
++
++# --- concurrency -----------------------------------------------------------
++
++
++def test_concurrent_threads_deliver_each_job_once(db) -> None:
++    store = JobStore(db)
++    ids = [store.enqueue({"i": i}, URL) for i in range(200)]
++    delivered = []
++
++    def work(n):
++        # A store per thread, so only SQLite stands between competing claims.
++        d = Dispatcher(JobStore(db), lambda job: delivered.append(job.id), f"w{n}")
++        while d.process_one():
++            pass
++
++    run_threads(16, work)
++    assert Counter(delivered) == Counter(ids)
++    assert {store.get_job(i).status for i in ids} == {"completed"}
++
++
++WORKER_SCRIPT = """
++import sys, time
++from ledgerqueue import Dispatcher, JobStore
++store = JobStore(sys.argv[1])
++def deliver(job):
++    print(job.id, job.attempts, flush=True)
++    if job.attempts == 1 and job.payload["i"] % 3 == 0:
++        raise RuntimeError("flaky")
++d = Dispatcher(store, deliver, sys.argv[2])
++idle_since = time.monotonic()
++while time.monotonic() - idle_since < 1.0:
++    if d.process_one():
++        idle_since = time.monotonic()
++    else:
++        time.sleep(0.01)
++"""
++
++
++def test_concurrent_processes_with_retry_burst(db) -> None:
++    store = JobStore(db)
++    ids = [store.enqueue({"i": i}, URL) for i in range(150)]
++    procs = [
++        subprocess.Popen(
++            [sys.executable, "-c", WORKER_SCRIPT, db, f"p{n}"],
++            cwd=ROOT,
++            stdout=subprocess.PIPE,
++            stderr=subprocess.PIPE,
++            text=True,
++        )
++        for n in range(6)
++    ]
++    seen = []
++    for proc in procs:
++        out, err = proc.communicate(timeout=90)
++        assert proc.returncode == 0, err
++        assert "locked" not in err
++        seen += [tuple(line.split()) for line in out.splitlines()]
++
++    expected = [(job_id, "1") for job_id in ids]
++    expected += [(job_id, "2") for i, job_id in enumerate(ids) if i % 3 == 0]
++    assert Counter(seen) == Counter(expected)
++    assert {store.get_job(i).status for i in ids} == {"completed"}
++
++
++def test_concurrent_startup_of_new_database(db) -> None:
++    run_threads(12, lambda n: JobStore(db).enqueue({"n": n}, URL))
++
++
++def test_idle_poll_does_not_need_the_write_lock(db) -> None:
++    store = JobStore(db, busy_timeout=0.1)
++    writer = sqlite3.connect(db, isolation_level=None)
++    writer.execute("BEGIN IMMEDIATE")
++    try:
++        assert store.claim_next("w") is None
++    finally:
++        writer.close()
++
++
++def test_polling_queries_use_indexes(db) -> None:
++    store = JobStore(db)
++    store.enqueue({}, URL)
++    statements = []
++    original = store._connect
++
++    def traced():
++        conn = original()
++        conn.set_trace_callback(statements.append)
++        return conn
++
++    store.close()  # drop the pooled connection so the traced one is used
++    store._connect = traced
++    store.claim_next("w")
++
++    conn = sqlite3.connect(db)
++    queries = [
++        s
++        for s in statements
++        if "FROM jobs" in s or s.lstrip().startswith("UPDATE jobs")
++    ]
++    assert queries
++    for query in queries:
++        plan = " ".join(r[-1] for r in conn.execute("EXPLAIN QUERY PLAN " + query))
++        assert "USING" in plan, (query, plan)
++        assert "TEMP B-TREE" not in plan, (query, plan)
++    conn.close()
++
++
++# --- crash recovery --------------------------------------------------------
++
++
++def test_killed_worker_job_is_recovered(db) -> None:
++    store = JobStore(db)
++    job_id = store.enqueue({}, URL)
++    script = (
++        "import sys, time\n"
++        "from ledgerqueue import Dispatcher, JobStore\n"
++        "def hang(job):\n"
++        "    print('claimed', flush=True)\n"
++        "    time.sleep(60)\n"
++        "Dispatcher(JobStore(sys.argv[1]), hang, 'doomed', lease_seconds=0.5)"
++        ".process_one()\n"
++    )
++    proc = subprocess.Popen(
++        [sys.executable, "-c", script, db],
++        cwd=ROOT,
++        stdout=subprocess.PIPE,
++        text=True,
++    )
++    try:
++        assert proc.stdout.readline().strip() == "claimed"
++    finally:
++        proc.kill()
++        proc.communicate()
++
++    time.sleep(0.7)
++    assert Dispatcher(store, lambda job: None, "w2").process_one() is True
++    job = store.get_job(job_id)
++    assert (job.status, job.attempts) == ("completed", 2)
++
++
++def test_job_that_keeps_crashing_workers_is_dead_lettered(db) -> None:
++    store = JobStore(db)
++    job_id = store.enqueue({}, URL, max_attempts=2)
++    for _ in range(2):
++        assert store.claim_next("w").id == job_id
++        expire(db, job_id)
++    assert store.claim_next("w") is None
++    job = store.get_job(job_id)
++    assert (job.status, job.attempts) == ("dead_letter", 2)
++    assert "lease expired" in job.last_error
++    assert job.worker_id is None and job.lease_token is None
++
++
++def test_heartbeat_keeps_slow_delivery_from_being_taken_over(db) -> None:
++    store = JobStore(db, lease_seconds=0.6)
++    job_id = store.enqueue({}, URL)
++    started = threading.Event()
++    calls = []
++
++    def slow(job):
++        calls.append(job.id)
++        started.set()
++        time.sleep(1.8)
++
++    t = threading.Thread(target=Dispatcher(store, slow, "slow").process_one)
++    t.start()
++    assert started.wait(5)
++    while t.is_alive():
++        assert store.claim_next("thief") is None
++        time.sleep(0.05)
++    t.join()
++    assert calls == [job_id]
++    assert store.get_job(job_id).status == "completed"
++
++
++# --- state transitions -----------------------------------------------------
++
++
++@pytest.mark.parametrize("late", ["complete", "fail"])
++def test_stale_worker_cannot_touch_a_new_claim(db, late) -> None:
++    store = JobStore(db)
++    job_id = store.enqueue({}, URL)
++    # Same worker_id on purpose: it is the Dispatcher default.
++    old = store.claim_next("worker-1")
++    expire(db, job_id)
++    new = store.claim_next("worker-1")
++
++    if late == "complete":
++        assert store.complete(job_id, lease_token=old.lease_token) is False
++    else:
++        assert store.fail(job_id, "late", lease_token=old.lease_token) is False
++    assert store.heartbeat(job_id, old.lease_token) is False
++    assert store.get_job(job_id).status == "running"
++    assert store.complete(job_id, lease_token=new.lease_token) is True
++
++
++@pytest.mark.parametrize("terminal", ["completed", "dead_letter"])
++def test_terminal_states_are_final(db, terminal) -> None:
++    store = JobStore(db)
++    job_id = store.enqueue({}, URL, max_attempts=1)
++    store.claim_next("w")
++    if terminal == "completed":
++        store.complete(job_id)
++    else:
++        store.fail(job_id, "boom")
++    before = store.get_job(job_id)
++
++    assert store.complete(job_id) is False
++    assert store.fail(job_id, "late") is False
++    assert store.get_job(job_id) == before
++    assert store.claim_next("w") is None
++
++
++def test_unclaimed_job_cannot_be_completed_or_failed(db) -> None:
++    store = JobStore(db)
++    job_id = store.enqueue({}, URL)
++    assert store.complete(job_id) is False
++    assert store.fail(job_id, "x") is False
++    assert store.get_job(job_id).status == "pending"
++
++
++def test_wrong_worker_id_is_rejected(db) -> None:
++    store = JobStore(db)
++    job_id = store.enqueue({}, URL)
++    store.claim_next("a")
++    assert store.complete(job_id, worker_id="b") is False
++    assert store.complete(job_id, worker_id="a") is True
++
++
++def test_error_while_recording_success_is_not_a_delivery_failure(db) -> None:
++    store = JobStore(db)
++    job_id = store.enqueue({}, URL)
++
++    def broken(*args, **kwargs):
++        raise sqlite3.OperationalError("disk I/O error")
++
++    store.complete = broken
++    with pytest.raises(sqlite3.OperationalError):
++        Dispatcher(store, lambda job: None).process_one()
++    job = store.get_job(job_id)
++    assert job.status == "running" and job.last_error is None
++
++
++# --- idempotency -----------------------------------------------------------
++
++
++def test_concurrent_duplicate_enqueue_creates_one_job(db) -> None:
++    store = JobStore(db)
++    ids = []
++    run_threads(16, lambda n: ids.append(store.enqueue({}, URL, "evt-1")))
++    assert len(ids) == 16 and len(set(ids)) == 1
++    delivered = []
++    d = Dispatcher(store, lambda job: delivered.append(job.delivery_key))
++    while d.process_one():
++        pass
++    assert delivered == ["evt-1"]
++    # Still deduplicated after completion.
++    assert store.enqueue({}, URL, "evt-1") == ids[0]
++    assert d.process_one() is False
++
++
++def test_idempotency_scope(db) -> None:
++    store = JobStore(db)
++    a = store.enqueue({}, URL, "k")
++    assert store.enqueue({}, URL + "/other", "k") != a
++    assert store.enqueue({}, URL) != store.enqueue({}, URL)
++    assert store.enqueue({}, URL, "") != store.enqueue({}, URL, "")
++
++
++def test_delivery_key_is_stable_across_retries(db) -> None:
++    store = JobStore(db)
++    job_id = store.enqueue({}, URL)
++    keys = []
++
++    def flaky(job):
++        keys.append(job.delivery_key)
++        if len(keys) == 1:
++            raise RuntimeError("timeout")
++
++    d = Dispatcher(store, flaky)
++    d.process_one()
++    time.sleep(0.08)
++    d.process_one()
++    assert keys == [job_id, job_id]
++
++
++# --- compatibility ---------------------------------------------------------
++
++
++def test_default_in_memory_store_works_across_threads() -> None:
++    store = JobStore()
++    ids = [store.enqueue({"i": i}, URL) for i in range(50)]
++    delivered = []
++
++    def work(n):
++        d = Dispatcher(store, lambda job: delivered.append(job.id), f"w{n}")
++        while d.process_one():
++            pass
++
++    run_threads(8, work)
++    assert Counter(delivered) == Counter(ids)
++
++
++def test_upgrades_database_from_previous_version(db) -> None:
++    conn = sqlite3.connect(db)
++    with conn:
++        conn.execute(
++            """
++            CREATE TABLE jobs (
++                id TEXT PRIMARY KEY, payload TEXT NOT NULL,
++                webhook_url TEXT NOT NULL, status TEXT NOT NULL,
++                attempts INTEGER NOT NULL DEFAULT 0,
++                max_attempts INTEGER NOT NULL DEFAULT 3,
++                worker_id TEXT, idempotency_key TEXT, last_error TEXT,
++                available_at REAL NOT NULL, created_at REAL NOT NULL,
++                updated_at REAL NOT NULL)
++            """
++        )
++        now = time.time()
++        for job_id, status, key, stamp in [
++            ("stuck", "running", None, 1.0),
++            ("live", "running", None, now),
++            ("first", "completed", "dup", 2.0),
++            ("second", "completed", "dup", 3.0),
++        ]:
++            conn.execute(
++                "INSERT INTO jobs VALUES (?, '{}', ?, ?, 1, 3, 'old', ?, NULL, "
++                "?, ?, ?)",
++                (job_id, URL, status, key, stamp, stamp, stamp),
++            )
++    conn.close()
++
++    store = JobStore(db)
++    JobStore(db)  # upgrading twice is harmless
++    assert store.enqueue({}, URL, "dup") == "first"
++    assert store.claim_next("new").id == "stuck"
++    assert store.claim_next("new") is None
++    assert store.get_job("live").status == "running"
++    assert store.complete("live") is True
++
++
++def test_connections_are_reused_and_close_releases_the_file(db) -> None:
++    opened = []
++
++    class Counting(JobStore):
++        def _connect(self):
++            opened.append(1)
++            return super()._connect()
++
++    with Counting(db) as store:
++        for _ in range(20):
++            store.enqueue({}, URL)
++        assert len(opened) == 1
++    Path(db).unlink()  # fails on Windows if a connection is still open
++
++
++def test_store_is_usable_after_close(db) -> None:
++    store = JobStore(db)
++    job_id = store.enqueue({}, URL)
++    store.close()
++    assert store.get_job(job_id).status == "pending"
++    store.close()

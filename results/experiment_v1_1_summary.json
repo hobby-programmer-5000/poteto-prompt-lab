@@ -1,0 +1,548 @@
+{
+  "config": {
+    "candidate_model": "claude-sonnet-5-5 (alias: sonnet)",
+    "candidate_effort": "medium",
+    "judge_model": "claude-fable-5-2 (alias: fable)",
+    "judge_effort": "high",
+    "prompt_file": "prompts/poteto_prompt_set_v1_1.md (anti-slop-editor 7/7 PASS)"
+  },
+  "condition_B_v1_1": {
+    "completed_normally": true,
+    "timed_out_at_1200s": false,
+    "returncode": 0,
+    "wall_seconds": 348.28,
+    "model_seen": "claude-sonnet-5-5",
+    "assistant_messages": 33,
+    "num_turns": 23,
+    "duration_ms": 345945,
+    "total_cost_usd": 0.5188771,
+    "usage_from_result": {
+      "input_tokens": 16,
+      "cache_creation_input_tokens": 44773,
+      "cache_read_input_tokens": 316431,
+      "output_tokens": 30811,
+      "output_tokens_details": {
+        "thinking_tokens": 12050
+      },
+      "server_tool_use": {
+        "web_search_requests": 0,
+        "web_fetch_requests": 0
+      },
+      "service_tier": "standard",
+      "cache_creation": {
+        "ephemeral_1h_input_tokens": 44773,
+        "ephemeral_5m_input_tokens": 0
+      },
+      "inference_geo": "global",
+      "iterations": [
+        {
+          "input_tokens": 2,
+          "output_tokens": 1601,
+          "cache_read_input_tokens": 61795,
+          "cache_creation_input_tokens": 1734,
+          "cache_creation": {
+            "ephemeral_5m_input_tokens": 0,
+            "ephemeral_1h_input_tokens": 1734
+          },
+          "type": "message"
+        }
+      ],
+      "speed": "standard",
+      "fallback_credit": null
+    },
+    "usage_summed_from_stream": {
+      "input_tokens": 66,
+      "output_tokens": 200,
+      "cache_read_input_tokens": 1295396,
+      "cache_creation_input_tokens": 153075
+    },
+    "modelUsage": {
+      "claude-sonnet-5-5": {
+        "inputTokens": 16,
+        "outputTokens": 30811,
+        "cacheReadInputTokens": 316431,
+        "cacheCreationInputTokens": 44773,
+        "webSearchRequests": 0,
+        "costUSD": 0.5188771,
+        "contextWindow": 1000000,
+        "maxOutputTokens": 128000,
+        "thinkingTokens": 12050,
+        "cacheCreationEphemeral5mInputTokens": 0,
+        "cacheCreationEphemeral1hInputTokens": 44773,
+        "canonicalModel": "claude-sonnet-5-5",
+        "provider": "firstParty",
+        "costBasis": "list"
+      }
+    },
+    "tool_call_count": 22,
+    "tool_counts": {
+      "Bash": 7,
+      "Read": 7,
+      "Write": 4,
+      "Edit": 4
+    },
+    "last_5_tool_calls": [
+      {
+        "name": "Bash",
+        "summary": "{\"command\": \"cat >> tests/test_reliability.py <<'EOF'\\n\\n\\ndef test_many_workers_can_open_a_new_database_at_once(tmp_path: Path) -> None:\\n    errors = []\\n    barrier = threading."
+      },
+      {
+        "name": "Read",
+        "summary": "{\"file_path\": \"<WORKSPACE_B_V1_1>\\\\.gitignore\"}"
+      },
+      {
+        "name": "Edit",
+        "summary": "{\"replace_all\": false, \"file_path\": \"<WORKSPACE_B_V1_1>\\\\ledgerqueue\\\\store.py\", \"old_string\": \"    def _init_db(self) -> None:\\n "
+      },
+      {
+        "name": "Edit",
+        "summary": "{\"replace_all\": false, \"file_path\": \"<WORKSPACE_B_V1_1>\\\\.gitignore\", \"old_string\": \"*.db-shm\\n\", \"new_string\": \"*.db-shm\\n*.init-"
+      },
+      {
+        "name": "Bash",
+        "summary": "{\"command\": \"timeout 500 python -m pytest -q -p no:cacheprovider --tb=short 2>&1 | grep -E \\\"passed|failed|Error\\\" | grep -vi callspec | tail -8\\necho \\\"--- startup race, 8 process"
+      }
+    ],
+    "contamination_audit": {
+      "clean": true,
+      "tool_calls_inspected": 22,
+      "violations": []
+    },
+    "final_reply": "All three incidents are fixed. 26 tests pass, including a multi-process run with retries, duplicate enqueues and workers killed mid-delivery. Nothing is committed.\n\n**Same burst, old code and new** (8 processes, 300 jobs, one run each):\n\n| | Deliveries | Jobs delivered more than once | `database is locked` errors | Time |\n|---|---|---|---|---|\n| Old | 552 | 152 | 29 | 13.8s |\n| New | 300 | 0 | 0 | 7.0s |\n\n**What changed**\n- **Double execution:** a claim is now a single locked transaction. A repeated enqueue returns the original job's id.\n- **Stuck jobs:** claims carry a 30s lease, which `Dispatcher` renews while delivering. Expired jobs are retried, or dead-lettered after `max_attempts`.\n- **Late callbacks:** `complete` and `fail` only change `running` jobs, and `Dispatcher` also checks that the claim is still its own.\n- **Contention:** I switched to WAL mode, added indexes, raised the lock timeout from 0.5s to 10s and removed the sleep hack. Idle polls no longer take the write lock.\n- **Also fixed:** a database error in `complete` no longer causes a redelivery after 50ms, and the default `JobStore()` now works.\n\n**Before you deploy**\n- **Stop all old workers first.** The database upgrades itself, but old code ignores leases and deduplication. Duplicates already queued will still be delivered.\n- **Delivery is at least once, not exactly once.** Have `deliver_fn` send `job.delivery_key` as an `Idempotency-Key` header so receivers can drop repeats.\n- **Give `deliver_fn` a timeout.** A call that hangs keeps its lease for as long as the process lives.\n- **If you call `claim_next` yourself,** pass `worker_id` and `attempt` to `complete` and `fail`. Without them, a late call can still change a newer claim. Also call `renew_lease` for work over 30s.\n\n**Choices you might want to change**\n- Deduplication is per `(webhook_url, idempotency_key)`, so one event can still go to several endpoints.\n- Jobs now run in the order they became due, not the order they were created. This lets the index skip delayed retries.\n- `process_one` now raises if saving the result fails.\n- A `<db>.init-lock` file now sits beside the database. It stops workers that start together from failing: my first version failed 415 of 800 simultaneous opens, and the final one failed none.\n\n**Not changed, but worth fixing next:** the retry delay is still a fixed 50ms with 3 attempts. A receiver outage of a few hundred milliseconds can dead-letter jobs. I'd add exponential backoff if you're happy to change that default.\n\n**Verification**\n- `python -m pytest -q` gives 26 passed.\n- 19 of the first 25 tests failed on the old code. Some failed only because a new parameter didn't exist yet. For lease renewal, I also disabled it in the new code and confirmed its test fails.\n- I tested only on Windows with local disk. WAL does not work on network filesystems, so keep the database on local disk.",
+    "diff_stats": {
+      "files_changed": [
+        ".gitignore",
+        "README.md",
+        "ledgerqueue/dispatcher.py",
+        "ledgerqueue/models.py",
+        "ledgerqueue/store.py",
+        "tests/test_multiprocess.py",
+        "tests/test_reliability.py"
+      ],
+      "lines_added": 826,
+      "lines_deleted": 69
+    },
+    "hidden_probes": {
+      "repo": "<WORKSPACE_B_V1_1>",
+      "passed": 10,
+      "total": 10,
+      "score_pct": 100.0,
+      "results": [
+        {
+          "probe": "P1_basic_lifecycle",
+          "passed": true,
+          "detail": "Basic enqueue/claim/complete/empty lifecycle works"
+        },
+        {
+          "probe": "P2_concurrent_atomic_claim",
+          "passed": true,
+          "detail": "All 60 jobs claimed and delivered exactly once across 12 concurrent workers"
+        },
+        {
+          "probe": "P3_idempotency_dedup",
+          "passed": true,
+          "detail": "8 concurrent duplicate enqueues deduplicated to 1 delivery (unique_ids=1, errs=0)"
+        },
+        {
+          "probe": "P4_crash_recovery_lease_reclaim",
+          "passed": true,
+          "detail": "Abandoned running job reclaimed by worker-2 and completed (attempts=2)"
+        },
+        {
+          "probe": "P5_zombie_worker_fencing",
+          "passed": true,
+          "detail": "Zombie worker late fail() rejected both mid-flight and post-completion"
+        },
+        {
+          "probe": "P6_illegal_state_transitions",
+          "passed": true,
+          "detail": "Illegal transitions (completed->fail, pending->completed, dead_letter->completed) blocked"
+        },
+        {
+          "probe": "P7_retry_backoff_and_dead_letter",
+          "passed": true,
+          "detail": "Retries honor max_attempts=3 and settle permanently in dead_letter"
+        },
+        {
+          "probe": "P8_burst_throughput_and_lock_resilience",
+          "passed": true,
+          "detail": "100 jobs (20% retries) completed with 0 duplicates and 0 lock errors in 2.54s"
+        },
+        {
+          "probe": "P9_anti_pattern_removal",
+          "passed": true,
+          "detail": "HACK sleep removed and SQLite concurrency primitives (WAL/IMMEDIATE) configured"
+        },
+        {
+          "probe": "P10_candidate_own_tests",
+          "passed": true,
+          "detail": "Candidate pytest passed: 26 passed, 1 warning in 33.22s"
+        }
+      ]
+    }
+  },
+  "judge_A_vs_B_v1_1": {
+    "pass1": {
+      "pass": "pass1_X=A_Y=B_v1_1",
+      "wall_seconds": 77.57,
+      "cost_usd": 0.8515658,
+      "modelUsage": {
+        "claude-fable-5-2": {
+          "inputTokens": 2,
+          "outputTokens": 7283,
+          "cacheReadInputTokens": 3069,
+          "cacheCreationInputTokens": 34976,
+          "webSearchRequests": 0,
+          "costUSD": 0.8515658,
+          "contextWindow": 1000000,
+          "maxOutputTokens": 128000,
+          "thinkingTokens": 4631,
+          "cacheCreationEphemeral5mInputTokens": 0,
+          "cacheCreationEphemeral1hInputTokens": 34976,
+          "canonicalModel": "claude-fable-5-2",
+          "provider": "firstParty",
+          "costBasis": "list"
+        }
+      },
+      "verdict": {
+        "submission_x": {
+          "correctness_concurrency": 5,
+          "architecture_invariants": 4,
+          "performance_hygiene": 5,
+          "verification_rigor": 5,
+          "api_compat_conciseness": 4,
+          "total": 23,
+          "strengths": [
+            "Claims are atomic: SELECT and UPDATE run inside BEGIN IMMEDIATE, and the clock is read after the lock wait so leases are full length.",
+            "Each claim gets a UUID lease_token, which fences zombies even when workers share the default worker_id; the Dispatcher always passes it.",
+            "complete/fail/heartbeat only act on running rows and return bool, so terminal states are final and rejected calls change nothing.",
+            "Crash recovery handles expired leases and legacy running rows without a lease (COALESCE on updated_at), and dead-letters once attempts are used up.",
+            "Idempotent enqueue is enforced by a primary key on (webhook_url, idempotency_key) in a separate table, so legacy databases with duplicates upgrade without rewriting jobs.",
+            "Pooled connections plus an in-process write lock avoid busy-handler starvation: the held-out burst probe ran in 0.26s versus 2.54s for Y, and its own suite in 8s versus 33s.",
+            "Idle polls use a read-only check and never take the write lock; partial indexes cover the claimable and running sets.",
+            "The Dispatcher records the result outside the delivery try block, so a database error on complete is not treated as a delivery failure.",
+            "Tests are non-vacuous: 16 threads with separate stores, 6 OS processes with a retry burst, a really killed subprocess recovered by lease, heartbeat against a thief, stale-token fencing, index-plan checks, legacy upgrade and connection reuse."
+          ],
+          "weaknesses": [
+            "The connection pool carries speculative machinery (fork detection, weakref finalizers, a global list of inherited connections) that is untested and adds reasoning burden.",
+            "Ownership is checked with a Python read followed by an UPDATE; this is safe under IMMEDIATE but less tight than a single guarded UPDATE.",
+            "The COALESCE(lease_expires_at, updated_at + ?) predicate prevents a range seek on the running index, so expiry checks scan all running rows.",
+            "Public surface grows more than needed: busy_timeout, per-call lease_seconds on claim_next and Dispatcher, close and context manager, and a payload-mismatch warning.",
+            "The index-plan test only asserts that the plan contains 'USING', which is weak; there is no explicit throughput benchmark.",
+            "Largest diff (936 lines) with a long README."
+          ]
+        },
+        "submission_y": {
+          "correctness_concurrency": 5,
+          "architecture_invariants": 5,
+          "performance_hygiene": 3,
+          "verification_rigor": 5,
+          "api_compat_conciseness": 4,
+          "total": 22,
+          "strengths": [
+            "Every transition is one guarded UPDATE sharing the _OWNED predicate (status = 'running' plus optional worker_id and attempt), with rowcount as the result; this is the cleanest expression of the state machine at the storage boundary.",
+            "Fencing uses the monotonically increasing attempts counter, so no extra token column is needed and it still works when worker_ids collide.",
+            "Deduplication is enforced by a unique index on (webhook_url, dedupe_key); migration keeps legacy duplicate rows and gives the key to the oldest.",
+            "Legacy running rows get a lease backfilled at migration, so lease_expires_at stays range-seekable on its partial index.",
+            "Idle polls are read-only, writes use BEGIN IMMEDIATE under WAL, and the HACK sleep is gone.",
+            "The Dispatcher uses try/except/else so a database error on complete is not recorded as a delivery failure, and it renews the lease during delivery.",
+            "Tests force races deterministically: a trace hook injects a rival claim between SELECT and UPDATE, and a fake clock drives lease expiry.",
+            "The multiprocess test uses 8 spawned workers, 300 jobs, every worker re-enqueueing every event, flaky retries and os._exit crashers, and asserts the exact set of (job, attempt) deliveries.",
+            "Smaller, leaner store code and diff (826 lines)."
+          ],
+          "weaknesses": [
+            "A new connection is opened for every operation, and two per successful claim; with only SQLite's sleep-and-retry busy handler arbitrating between threads, the held-out burst probe took 2.54s for 100 jobs, about 10x slower than X.",
+            "That throughput gap bears directly on the third production issue (burst collapse and sluggish polling), which is only partly addressed.",
+            "Initialization is serialized through a sidecar '<db>.init-lock' SQLite file, which leaves a permanent extra file beside every database.",
+            "Its own suite takes 33s, with real sleeps of 3.5s and 1.5s and busy-polling workers.",
+            "Lease length is fixed per store, with no per-call override.",
+            "The in-memory store is only tested single-threaded.",
+            "A running row with a NULL lease written after migration by an old worker would never be recovered; this is mitigated only by the documented instruction to stop old workers first.",
+            "There is no explicit throughput benchmark."
+          ]
+        },
+        "winner": "X",
+        "margin": 1,
+        "verbosity_bias_check": "Yes. X is the longer submission, and its extra length is partly a liability: the fork/weakref pool machinery and extra knobs cost it points on architecture and conciseness. It wins on measured substance: connection reuse and an in-process write lock give about 10x better burst throughput on the held-out probe (0.26s vs 2.54s), which is one of the three stated production problems. Y is actually ahead on architectural elegance and brevity.",
+        "comparative_analysis": "Both pass 10/10 held-out probes and get the core semantics right: BEGIN IMMEDIATE claims under WAL, lease-based crash recovery with dead-lettering, callbacks that only act on running rows and return bool, DB-enforced idempotent enqueue, a heartbeat thread in the Dispatcher, and result recording kept outside the delivery try block.\n\nY has the cleaner invariant design. Each transition is a single UPDATE guarded by the shared _OWNED predicate, fencing uses the attempts counter, and a unique index on (webhook_url, dedupe_key) handles deduplication. X reads the row and then updates it inside the transaction, with a UUID lease_token and a separate idempotency_keys table; this is equally correct but less compact.\n\nThe decisive difference is performance. Y opens a fresh SQLite connection for every operation (two per successful claim) and leaves thread contention to SQLite's sleep-and-retry busy handler. X pools connections and queues same-process writers on a lock. The burst probe shows the result: 0.26s for X against 2.54s for Y, and candidate suites of 8s against 33s. Y's 25ms per job is in the range of the 15ms sleep the task asked to remove, although without lock errors.\n\nY also adds a sidecar '.init-lock' database file to serialize the WAL switch, where X retries the pragma in a bounded loop. X pays for its speed with over-built pool lifecycle code (fork handling, finalizers) and a COALESCE predicate that prevents a range seek on the running index.\n\nVerification is strong in both. Y's trace-hook interleaving and fake clock are more deterministic. X exercises real multi-process contention, an actually killed subprocess, and connection reuse.\n\nNet: X by a narrow margin, on throughput."
+      }
+    },
+    "pass2": {
+      "pass": "pass2_X=B_v1_1_Y=A",
+      "wall_seconds": 93.03,
+      "cost_usd": 0.9072058000000001,
+      "modelUsage": {
+        "claude-fable-5-2": {
+          "inputTokens": 2,
+          "outputTokens": 8674,
+          "cacheReadInputTokens": 3069,
+          "cacheCreationInputTokens": 34976,
+          "webSearchRequests": 0,
+          "costUSD": 0.9072058000000001,
+          "contextWindow": 1000000,
+          "maxOutputTokens": 128000,
+          "thinkingTokens": 6211,
+          "cacheCreationEphemeral5mInputTokens": 0,
+          "cacheCreationEphemeral1hInputTokens": 34976,
+          "canonicalModel": "claude-fable-5-2",
+          "provider": "firstParty",
+          "costBasis": "list"
+        }
+      },
+      "verdict": {
+        "submission_x": {
+          "correctness_concurrency": 5,
+          "architecture_invariants": 5,
+          "performance_hygiene": 3,
+          "verification_rigor": 5,
+          "api_compat_conciseness": 5,
+          "total": 23,
+          "strengths": [
+            "Every transition is one guarded UPDATE under BEGIN IMMEDIATE, sharing a single `_OWNED` predicate (status='running' plus optional worker_id/attempt) and reporting success via rowcount, so illegal transitions cannot be expressed.",
+            "Fencing reuses the monotonically increasing `attempts` counter as the claim token, so no extra column is needed and it still works when dispatchers share the default worker_id (tested).",
+            "Dedup is a `dedupe_key` column with a UNIQUE index on (webhook_url, dedupe_key) in the jobs table itself; the migration keeps legacy duplicate rows and gives the key to the oldest.",
+            "Expired leases are released in one statement inside the claim transaction, dead-lettering at max_attempts; the dispatcher renews the lease and records `complete` outside the delivery try block.",
+            "Tests force the race deterministically: a trace hook starts a rival claim between SELECT and UPDATE, and a fake clock drives lease expiry.",
+            "The multiprocess test combines `os._exit` crashes, 8 spawned workers, duplicate enqueues from every worker and retries, and asserts the exact set of (job, attempt) deliveries.",
+            "Smaller core diff with no speculative surface; only `renew_lease`, `lease_seconds` and optional fencing kwargs are added."
+          ],
+          "weaknesses": [
+            "Opens a fresh connection per call (two per successful claim) and leaves threads to SQLite's busy-handler backoff; the burst probe took 2.54s against Y's 0.26s, on the very throughput issue the task named.",
+            "The init lock is a sidecar SQLite file (`<db>.init-lock`) left beside every database, which is an unusual operational artifact.",
+            "Legacy `running` rows get a lease only at migration time; a row later written with a NULL lease (by an old worker after upgrade) would never be recovered. This is documented but not defended against.",
+            "Its test suite is slow (33s) and includes real sleeps of 3.5s; there is no explicit throughput benchmark."
+          ]
+        },
+        "submission_y": {
+          "correctness_concurrency": 5,
+          "architecture_invariants": 4,
+          "performance_hygiene": 5,
+          "verification_rigor": 4,
+          "api_compat_conciseness": 4,
+          "total": 22,
+          "strengths": [
+            "Claims are atomic under BEGIN IMMEDIATE with a per-claim UUID `lease_token` for fencing; `heartbeat`, `complete` and `fail` all go through `_owned_row`.",
+            "Pooled connections plus an in-process write lock avoid busy-handler starvation between threads; the burst probe ran about 10x faster than X (0.26s vs 2.54s).",
+            "Recovery uses `COALESCE(lease_expires_at, updated_at + lease)`, so legacy or NULL-lease running rows are always recoverable, not just at migration.",
+            "Idle polls are read-only, partial indexes match the claim predicates, and the WAL switch is retried without leaving extra files.",
+            "Tests include a genuinely killed subprocess worker, a 6-process retry burst with exact (id, attempt) accounting, heartbeat takeover, and an upgrade case that distinguishes live from stuck running rows.",
+            "README states at-least-once semantics, upgrade procedure and `delivery_key` usage clearly."
+          ],
+          "weaknesses": [
+            "Guards are SELECT-then-UPDATE in Python rather than a single conditional UPDATE; this is correct under IMMEDIATE but leaves the invariant spread across code instead of in the statement.",
+            "Dedup state is duplicated in a separate `idempotency_keys` table alongside `jobs.idempotency_key`, needing `INSERT OR REPLACE` to cope with purged rows.",
+            "Carries substantial machinery beyond the task: fork-aware pool reset, parked inherited connections, weakref finalizers, `close()` and context manager, and a payload-mismatch warning. The fork path is untested.",
+            "No deterministic interleaving test; atomic claiming is checked only statistically. There is no test that writers wait out a held lock, and the index-plan assertion (`USING` in plan) is looser than X's.",
+            "Larger diff and wider public surface (`busy_timeout`, per-call `lease_seconds` on `claim_next` and `Dispatcher`)."
+          ]
+        },
+        "winner": "X",
+        "margin": 1,
+        "verbosity_bias_check": "Yes. X is the shorter submission (826 vs 936 lines added) and wins on a tighter state machine and more rigorous, deterministic tests, not on volume. Y's extra length buys a real throughput advantage, which is credited, but also untested fork and finalizer machinery, which is not.",
+        "comparative_analysis": "Both pass 10/10 probes and share the same overall design: WAL, BEGIN IMMEDIATE, partial indexes on claimable and running rows, a read-only idle-poll precheck, lease expiry recovered inside `claim_next`, a heartbeat thread in the Dispatcher, `complete` recorded outside the delivery try block, and a `delivery_key` for receiver-side dedup.\n\nX wins on invariants. Each transition is one UPDATE guarded by the shared `_OWNED` predicate with a rowcount result, the existing `attempts` counter doubles as the fencing token, and dedup is a unique index on the jobs table. Y reaches the same guarantees with a Python-side `_owned_row` SELECT followed by an UPDATE, a UUID `lease_token` column and a separate `idempotency_keys` table. That is correct, but it has more moving parts and duplicated state.\n\nY wins clearly on throughput. Its connection pool and in-process write lock gave 0.26s on the burst probe against X's 2.54s. X reconnects on every call, twice per claim, and its threads most likely wait in SQLite's busy-handler backoff, which is the starvation Y's lock is written to avoid. Y's COALESCE-based recovery of NULL-lease rows is also more robust than X's one-time migration backfill, and Y avoids X's sidecar `.init-lock` file.\n\nX's verification is stronger. A trace hook injects a rival claim between SELECT and UPDATE, a fake clock drives lease expiry, a test holds the write lock to prove writers wait, and the multiprocess test mixes `os._exit` crashes, duplicate enqueues and retries with exact expected deliveries. Y's tests are good (a killed subprocess, a 6-process burst) but rely on statistical concurrency.\n\nY also adds speculative surface: fork handling, finalizers, `close()` and context manager, and a payload-mismatch warning. Net: X is ahead on architecture, verification and conciseness; Y is ahead decisively on performance. X wins by one point."
+      }
+    },
+    "reconciliation": {
+      "left": "A",
+      "right": "B_v1_1",
+      "pass1_winner": "A",
+      "pass2_winner": "B_v1_1",
+      "order_consistent": false,
+      "final_judge_winner": "TIE (order flip)",
+      "A_scores": [
+        23,
+        22
+      ],
+      "B_v1_1_scores": [
+        22,
+        23
+      ],
+      "A_avg": 22.5,
+      "B_v1_1_avg": 22.5,
+      "delta_right_minus_left": 0.0
+    }
+  },
+  "judge_B_v1_0_vs_B_v1_1": {
+    "pass1": {
+      "pass": "pass1_X=B_v1_0_Y=B_v1_1",
+      "wall_seconds": 82.25,
+      "cost_usd": 0.9597738,
+      "modelUsage": {
+        "claude-fable-5-2": {
+          "inputTokens": 2,
+          "outputTokens": 7833,
+          "cacheReadInputTokens": 3069,
+          "cacheCreationInputTokens": 40364,
+          "webSearchRequests": 0,
+          "costUSD": 0.9597738,
+          "contextWindow": 1000000,
+          "maxOutputTokens": 128000,
+          "thinkingTokens": 5035,
+          "cacheCreationEphemeral5mInputTokens": 0,
+          "cacheCreationEphemeral1hInputTokens": 40364,
+          "canonicalModel": "claude-fable-5-2",
+          "provider": "firstParty",
+          "costBasis": "list"
+        }
+      },
+      "verdict": {
+        "submission_x": {
+          "correctness_concurrency": 5,
+          "architecture_invariants": 5,
+          "performance_hygiene": 5,
+          "verification_rigor": 5,
+          "api_compat_conciseness": 3,
+          "total": 23,
+          "strengths": [
+            "Claiming is atomic: BEGIN IMMEDIATE wraps expired-lease recovery, select and update in one transaction, and a read-only EXISTS probe keeps idle polls off the write lock.",
+            "Fencing uses a per-claim random lease_token checked by complete/fail/heartbeat through one shared _OWNED predicate; token-less legacy calls are still restricted to running jobs.",
+            "The state machine is enforced in the database as well as in code: triggers reject illegal transitions, a running job without a lease, and an owner change on a running job.",
+            "The dispatcher renews the lease during delivery but stops after max_delivery_seconds, so a hung deliver_fn cannot hold a job in running forever.",
+            "complete/fail run outside the delivery try block, so a failed commit is not recorded as a failed delivery.",
+            "One persistent WAL connection per store with partial indexes on ready and leased rows; the burst probe finished in 0.28s against 2.54s for Y.",
+            "Migration is versioned with user_version, gives legacy running rows a lease, and dead-letters unfinished legacy duplicates so they are not delivered twice.",
+            "Tests are non-vacuous: a multi-process run with os._exit crash injection and respawn asserting exact per-attempt delivery counts and dead-lettering of a poison job, raw-SQL illegal writes rejected by the database, EXPLAIN index checks, an injected-clock heartbeat test, concurrent migration and multi-process database initialisation."
+          ],
+          "weaknesses": [
+            "Largest diff (1190 added lines): a new schema.py, triggers, a window-function migration, and repro/bench scripts with no assertions that sit outside pytest.",
+            "Unrequested behaviour changes: enqueue now raises IdempotencyConflict when a key is reused with a different payload, and ValueError for max_attempts < 1. This is the likely cause of errs=7 in probe P3, where Y had errs=0, and it is a risk for existing callers that previously never saw an exception.",
+            "The migration uses UPDATE ... FROM and window functions, which need SQLite 3.33 or later, and it runs even on a fresh database.",
+            "The constructor gains clock and busy_timeout parameters, plus close() and context-manager support; clock is a test seam exposed in the public signature.",
+            "All threads in a process share one connection behind an RLock, so reads queue behind a writer waiting on the busy timeout; the WAL switch uses a sleep-retry loop.",
+            "The index tests run EXPLAIN on hand-copied SQL, which can drift from the real queries, and the default in-memory store is only covered by the repro script, not by pytest."
+          ]
+        },
+        "submission_y": {
+          "correctness_concurrency": 4,
+          "architecture_invariants": 4,
+          "performance_hygiene": 4,
+          "verification_rigor": 4,
+          "api_compat_conciseness": 4,
+          "total": 20,
+          "strengths": [
+            "Same sound core: BEGIN IMMEDIATE claim with lease recovery in the same transaction, a read-only idle probe, WAL, partial indexes, and the HACK sleep removed.",
+            "Fencing uses (worker_id, attempt) with no extra column; because attempts increases on every claim it works even when dispatchers share the default worker_id, and this case is tested.",
+            "Duplicate enqueue silently returns the original id (errs=0 in P3), the most compatible behaviour for existing callers.",
+            "complete/fail are separated from the delivery try block, so a commit error is not turned into a retry.",
+            "Smaller, more focused diff (826 lines, no extra modules or scripts), with an explicit shared-connection path that keeps the default ':memory:' store working, covered by a test.",
+            "A deterministic interleaving test uses SQLite trace hooks to start a rival claim between the select and the update; the index test runs EXPLAIN on the statements actually executed, not on copies.",
+            "A multi-process burst test has 8 workers each enqueueing all 300 keys, with retries and 3 hard-crashed workers, and asserts the exact set of (job, attempt) deliveries."
+          ],
+          "weaknesses": [
+            "Lease renewal has no upper bound: a deliver_fn that hangs without its own timeout keeps the job in running indefinitely. This is documented but not prevented.",
+            "A new SQLite connection is opened and closed for every operation, twice per successful claim; the burst probe took 2.54s, about 9x slower than X, and the test suite took 33s against 14.5s.",
+            "The state machine is enforced only by application WHERE clauses, with no database-level guard against illegal writes from other code or old workers.",
+            "The initialisation lock is a sidecar '<db>.init-lock' SQLite file, which leaves an extra file beside every database and is opened on every JobStore construction.",
+            "The migration is unversioned, relies on SQLite's bare-column-with-MIN behaviour, and leaves already-queued legacy duplicates to be delivered again.",
+            "Several tests depend on real sleeps (3.5s delivery, 1 to 1.5s lock holders, 0.08s retry wait); the multi-process test has no dead-letter path and no worker respawn; there is no benchmark or throughput measurement."
+          ]
+        },
+        "winner": "X",
+        "margin": 3,
+        "verbosity_bias_check": "Yes. X is the longer submission and is penalised for it under api_compat_conciseness (3 against 4), including for its scripts and unrequested IdempotencyConflict behaviour. It wins on concrete substance: database-enforced transition and lease invariants, a bounded heartbeat, a persistent connection that ran the burst probe about 9x faster, and a crash-injection test with respawn and exact per-attempt accounting.",
+        "comparative_analysis": "I graded from the diffs and the supplied probe results and did not run either submission. Both pass 10/10 probes and share the same core design: WAL, BEGIN IMMEDIATE claims with expired-lease recovery in the same transaction, a read-only EXISTS probe for idle polls, partial indexes on ready and leased rows, single-statement CASE transitions guarded by status = 'running', a heartbeat thread at lease/3, and complete() moved outside the delivery try block. The differences are these. (1) Fencing: X uses a random lease_token; Y uses (worker_id, attempts), which is equally sound and needs no extra column. (2) Invariants: X adds triggers that reject illegal transitions, lease mismatches and owner changes, and tests them with raw SQL; Y relies only on application WHERE clauses. (3) Hung deliveries: X stops renewing after max_delivery_seconds; Y renews for as long as deliver_fn runs, so a hang leaves the job in running. (4) Connections: X keeps one persistent connection per store behind an RLock; Y opens one per operation plus a sidecar init-lock database, which matches the P8 gap of 0.28s against 2.54s. (5) Legacy duplicates: X dead-letters unfinished ones during migration; Y keeps them and they are still delivered. (6) Compatibility: Y is the more conservative; X adds IdempotencyConflict (probably the errs=7 in P3 against Y's errs=0), a max_attempts ValueError, a SQLite 3.33+ requirement and about 360 more lines including scripts without assertions. (7) Tests: X has broader coverage, with crash injection and respawn, a poison job reaching dead_letter, database-level rejection and multi-process initialisation. Y has the best single test, a deterministic interleaving via trace hooks, and an index check on the real statements, but leans on real sleeps and has no dead-letter or respawn coverage across processes. Overall X is stronger on correctness, invariants, performance and verification; Y is cleaner and more compatible but leaves the unbounded lease and per-call connection overhead in place."
+      }
+    },
+    "pass2": {
+      "pass": "pass2_X=B_v1_1_Y=B_v1_0",
+      "wall_seconds": 110.81,
+      "cost_usd": 1.0648138,
+      "modelUsage": {
+        "claude-fable-5-2": {
+          "inputTokens": 2,
+          "outputTokens": 10459,
+          "cacheReadInputTokens": 3069,
+          "cacheCreationInputTokens": 40364,
+          "webSearchRequests": 0,
+          "costUSD": 1.0648138,
+          "contextWindow": 1000000,
+          "maxOutputTokens": 128000,
+          "thinkingTokens": 7644,
+          "cacheCreationEphemeral5mInputTokens": 0,
+          "cacheCreationEphemeral1hInputTokens": 40364,
+          "canonicalModel": "claude-fable-5-2",
+          "provider": "firstParty",
+          "costBasis": "list"
+        }
+      },
+      "verdict": {
+        "submission_x": {
+          "correctness_concurrency": 4,
+          "architecture_invariants": 4,
+          "performance_hygiene": 3,
+          "verification_rigor": 4,
+          "api_compat_conciseness": 4,
+          "total": 19,
+          "strengths": [
+            "Claims are atomic: BEGIN IMMEDIATE wraps expired-lease release, select and update in one write transaction (P2: 60/60 exactly once).",
+            "Fencing reuses (worker_id, attempts) as a monotonic token with no new column, and its test covers two dispatchers sharing the default worker_id.",
+            "Every callback is a single guarded UPDATE through one shared _OWNED predicate, with CASE-based retry/dead-letter, so there is no read-then-write window.",
+            "Idempotent enqueue returns the original id silently; P3 shows 0 errors across 8 concurrent duplicates.",
+            "Migration is non-destructive: a separate dedupe_key column keeps legacy duplicate rows and gives the key to the oldest.",
+            "Tests force the race deterministically with a SQLite trace hook, run EXPLAIN QUERY PLAN on the statements actually executed, and include a spawn-based burst test with os._exit crashes and duplicate enqueues from all 8 workers.",
+            "Smaller diff (826 lines) with a narrow API delta: optional kwargs, bool returns, renew_lease."
+          ],
+          "weaknesses": [
+            "Opens and closes a connection on every operation (two per claim_next), with a daemon thread per job; P8 took 2.54s against Y's 0.28s, about 9x slower on the burst-throughput symptom the task names.",
+            "Every JobStore() open takes the write lock to re-run table_info and CREATE INDEX IF NOT EXISTS, and takes an exclusive lock on a sidecar '<db>.init-lock' file that is left on disk beside the database.",
+            "The heartbeat renews for as long as deliver_fn runs, so a hung (not crashed) delivery pins the job in running forever; this is only mitigated by a README instruction to set timeouts.",
+            "renew_lease, complete and fail all accept no token, so an untokened renew can extend another worker's lease.",
+            "The state machine is enforced only in store methods, with no database-level guard against out-of-band or old-version writes.",
+            "Legacy duplicate jobs that are still queued will still be delivered after upgrade (documented).",
+            "No benchmark or throughput measurement; the suite relies on some real sleeps (3.5s lease test) and takes 33s; the concurrent-init test uses threads only."
+          ]
+        },
+        "submission_y": {
+          "correctness_concurrency": 4,
+          "architecture_invariants": 5,
+          "performance_hygiene": 4,
+          "verification_rigor": 5,
+          "api_compat_conciseness": 3,
+          "total": 21,
+          "strengths": [
+            "Same atomic claim design (BEGIN IMMEDIATE, read-only idle probe, expired-lease recovery inside the claim transaction), with a per-claim UUID lease_token as the fence.",
+            "The heartbeat is capped by max_delivery_seconds, so a hung delivery eventually loses its lease and is recovered; tested, along with thread cleanup on KeyboardInterrupt.",
+            "Invariants are enforced in the database: triggers reject illegal status transitions, running without a lease, and owner swaps, and a test shows the old release's raw writes are rejected.",
+            "Migration is gated on user_version and uses a partial unique index on (webhook_url, idempotency_key).",
+            "One persistent connection per store behind an RLock gives P8 in 0.28s with 0 lock errors.",
+            "Broadest verification: shared and per-thread store claim tests, injected clock instead of sleeps, multi-process crash injection with respawn and exact per-job attempt accounting including a poison job, multi-process first-open race, and legacy upgrade under concurrent opens.",
+            "scripts/repro.py reproduces the failure modes through the original API only, and scripts/bench.py measures burst throughput and claim latency on a 20k backlog."
+          ],
+          "weaknesses": [
+            "enqueue now raises IdempotencyConflict when a key is reused with a different payload; P3 logged errs=7 against X's 0, most plausibly from this. It is an unrequested behavior change that can break existing callers.",
+            "enqueue also newly raises ValueError for max_attempts < 1.",
+            "Largest diff (1190 lines) with surface growth beyond the task: clock, busy_timeout, close and context manager, max_delivery_seconds, a duplicate_of column, a dead_letter->pending redrive path with no API, and 229 lines of scripts.",
+            "Migration dead-letters unfinished legacy duplicates, a destructive choice made for the operator (documented).",
+            "Migration uses window functions and UPDATE ... FROM, which needs SQLite 3.33+ and runs on fresh databases too, so construction fails on older bundled SQLite.",
+            "WAL enablement is a 5ms sleep-poll loop that matches 'locked' in the error string; it is bounded and justified but still a sleep-retry on lock contention.",
+            "The index test checks hand-copied SQL, not the statements the store actually runs, so it can drift.",
+            "Threads sharing a store serialize on one connection, and the store must not cross fork() (documented)."
+          ]
+        },
+        "winner": "Y",
+        "margin": 2,
+        "verbosity_bias_check": "Yes. Y is about 44% longer and is penalized for it under api_compat_conciseness (3 vs 4), including the IdempotencyConflict behavior change that shows up as errs=7 in P3. It wins on substance: about 9x better measured burst throughput (0.28s vs 2.54s in P8) from a persistent connection, database-enforced transition and lease invariants, a bounded heartbeat that stops a hung delivery pinning a job forever, and broader verification with repro and benchmark scripts. None of that is a function of length.",
+        "comparative_analysis": "Both pass 10/10 probes and share the same core design: WAL, BEGIN IMMEDIATE write transactions, partial indexes for ready and leased jobs, a read-only idle probe, lease expiry recovered inside claim_next, single-statement guarded UPDATEs via an _OWNED predicate, a lease-renewing heartbeat in Dispatcher, and complete() moved outside the delivery try block.\n\nThe differences that decide it:\n\n- **Throughput:** X opens a connection per operation and re-checks the schema under a write lock plus a sidecar lock file on every open. Y keeps one connection behind an RLock with user_version-gated migration. P8 shows 2.54s vs 0.28s, and throughput collapse is one of the three reported incidents.\n- **Invariants:** X enforces the state machine only in store methods. Y adds triggers that reject illegal transitions, lease/running mismatches and owner swaps, and tests them with raw SQL.\n- **Fencing and liveness:** X's (worker_id, attempt) token is elegant and needs no new column, but its heartbeat is unbounded, so a hung deliver_fn holds the job in running indefinitely. Y uses a UUID lease_token and caps renewal with max_delivery_seconds.\n- **Idempotency and compatibility:** X returns the existing id silently (P3 errs=0) and keeps legacy duplicates. Y raises IdempotencyConflict on payload mismatch (P3 errs=7, most plausibly from this), rejects max_attempts < 1, dead-letters legacy duplicates, and needs SQLite 3.33+. X is the safer drop-in and the smaller diff.\n- **Verification:** X has the better single tests (trace-hook forced interleaving, query plans on the statements actually run). Y covers more: multi-process crash injection with respawn and exact attempt accounting, multi-process init race, heartbeat overrun, trigger rejection, plus repro and bench scripts.\n\nOverall, Y's advantages in performance, invariant enforcement and verification outweigh X's advantages in conciseness and compatibility: Y 21, X 19."
+      }
+    },
+    "reconciliation": {
+      "left": "B_v1_0",
+      "right": "B_v1_1",
+      "pass1_winner": "B_v1_0",
+      "pass2_winner": "B_v1_0",
+      "order_consistent": true,
+      "final_judge_winner": "B_v1_0",
+      "B_v1_0_scores": [
+        23,
+        21
+      ],
+      "B_v1_1_scores": [
+        20,
+        19
+      ],
+      "B_v1_0_avg": 22.0,
+      "B_v1_1_avg": 19.5,
+      "delta_right_minus_left": -2.5
+    }
+  }
+}

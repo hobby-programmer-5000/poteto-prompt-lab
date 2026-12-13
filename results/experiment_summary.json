@@ -1,0 +1,482 @@
+{
+  "config": {
+    "candidate_model": "claude-sonnet-5-5 (alias: sonnet)",
+    "candidate_effort": "medium",
+    "judge_model": "claude-fable-5-2 (alias: fable)",
+    "judge_effort": "high",
+    "timeout_sec": 1200,
+    "pre_registered_rule": "B wins iff zero contamination AND ((probes_B >= probes_A AND judge_delta >= +2.0 with consistent order) OR (probes_B - probes_A >= +2 AND judge_B >= judge_A))"
+  },
+  "condition_A": {
+    "completed_normally": true,
+    "timed_out_at_1200s": false,
+    "model_seen": "claude-sonnet-5-5",
+    "assistant_messages": 45,
+    "num_turns": 24,
+    "duration_ms": 915876,
+    "total_cost_usd": 0.5746166,
+    "usage_from_result": {
+      "input_tokens": 26,
+      "cache_creation_input_tokens": 46442,
+      "cache_read_input_tokens": 589966,
+      "output_tokens": 32980,
+      "output_tokens_details": {
+        "thinking_tokens": 9347
+      },
+      "server_tool_use": {
+        "web_search_requests": 0,
+        "web_fetch_requests": 0
+      },
+      "service_tier": "standard",
+      "cache_creation": {
+        "ephemeral_1h_input_tokens": 46442,
+        "ephemeral_5m_input_tokens": 0
+      },
+      "inference_geo": "global",
+      "iterations": [
+        {
+          "input_tokens": 2,
+          "output_tokens": 1196,
+          "cache_read_input_tokens": 64031,
+          "cache_creation_input_tokens": 1167,
+          "cache_creation": {
+            "ephemeral_5m_input_tokens": 0,
+            "ephemeral_1h_input_tokens": 1167
+          },
+          "type": "message"
+        }
+      ],
+      "speed": "standard",
+      "fallback_credit": null
+    },
+    "usage_summed_from_stream": {
+      "input_tokens": 90,
+      "output_tokens": 237,
+      "cache_read_input_tokens": 1948238,
+      "cache_creation_input_tokens": 159211
+    },
+    "modelUsage": {
+      "claude-sonnet-5-5": {
+        "inputTokens": 26,
+        "outputTokens": 32980,
+        "cacheReadInputTokens": 589966,
+        "cacheCreationInputTokens": 46442,
+        "webSearchRequests": 0,
+        "costUSD": 0.5746166,
+        "contextWindow": 1000000,
+        "maxOutputTokens": 128000,
+        "thinkingTokens": 9347,
+        "cacheCreationEphemeral5mInputTokens": 0,
+        "cacheCreationEphemeral1hInputTokens": 46442,
+        "canonicalModel": "claude-sonnet-5-5",
+        "provider": "firstParty",
+        "costBasis": "list"
+      }
+    },
+    "tool_call_count": 23,
+    "tool_counts": {
+      "Bash": 12,
+      "Read": 6,
+      "Write": 3,
+      "Edit": 2
+    },
+    "last_5_tool_calls": [
+      {
+        "name": "Bash",
+        "summary": "{\"command\": \"cd \\\"<WORKSPACE_A>\\\" && export PYTHONDONTWRITEBYTECODE=1\\ncat > /tmp/lq/base_bench.py <<'EOF'\\nimport sys, os, threadin"
+      },
+      {
+        "name": "Bash",
+        "summary": "{\"command\": \"cd \\\"<WORKSPACE_A>\\\" && export PYTHONDONTWRITEBYTECODE=1\\ncat > /tmp/lq/final.py <<'EOF'\\ndef edit(p, old, new):\\n    s"
+      },
+      {
+        "name": "Bash",
+        "summary": "{\"command\": \"cd \\\"<WORKSPACE_A>\\\" && export PYTHONDONTWRITEBYTECODE=1; PYTHONTRACEMALLOC=25 python -X dev -m pytest -q -p no:anyio -"
+      },
+      {
+        "name": "Edit",
+        "summary": "{\"replace_all\": false, \"file_path\": \"<WORKSPACE_A>\\\\ledgerqueue\\\\store.py\", \"old_string\": \"            self._memory_conn = se"
+      },
+      {
+        "name": "Bash",
+        "summary": "{\"command\": \"cd \\\"<WORKSPACE_A>\\\" && export PYTHONDONTWRITEBYTECODE=1; python -X dev -m pytest -q -p no:anyio -p no:cacheprovider -W"
+      }
+    ],
+    "contamination_audit": {
+      "clean": true,
+      "tool_calls_inspected": 23,
+      "violations": []
+    },
+    "final_reply": "All three problems are fixed. The 26 tests pass (4 original, 22 new), including with warnings treated as errors, and your public method names and defaults still work. The changes are in your working tree, not committed.\n\n| Problem | Cause | Fix |\n|---|---|---|\n| Double execution | Two workers could read the same job before either marked it taken | Claiming is now a single locked transaction |\n| Duplicate enqueues | `idempotency_key` was stored but never checked | A repeat returns the original job ID |\n| Stuck `running` jobs | Nothing reclaimed a dead worker's job | Claims now expire (60s lease). `Dispatcher` renews it during delivery, and jobs out of attempts are dead-lettered |\n| Late callbacks | `complete` and `fail` updated any job in any state | Only `running` jobs can change, and a per-claim token blocks stale workers |\n| Lock errors and slowness | No indexes or WAL, a 0.5s timeout and a new connection per call | All addressed, and the 15ms sleep is gone |\n\nI also fixed two bugs you didn't report:\n- `JobStore()` with the default `:memory:` database failed with `no such table`.\n- If saving a successful delivery failed, it was recorded as a delivery failure and sent again.\n\n**Measured on this machine**\n- **Before:** 200 jobs across 16 threads gave 371 claims and 79 lock errors.\n- **After:** exactly 200 claims and no errors.\n- **Throughput:** the original managed 9–27 jobs/s. The new code ran at about 160–620 jobs/s, varying a lot between benchmark runs.\n\n**Before you deploy**\n- **Stop all old workers before starting new ones.** Old code ignores leases, so mixing versions brings the bugs back. The database upgrades itself.\n- **Give `deliver_fn` a network timeout.** The lease keeps renewing while it runs, so a hung call is never taken over.\n- **Delivery is at-least-once.** A worker can die after the receiver accepts a webhook but before that's recorded. Send `job.delivery_key` as an `Idempotency-Key` header and have receivers ignore repeats; the README has an example.\n- **Direct `claim_next` users need a small change.** Pass `lease_token=job.lease_token` to `complete`/`fail`, or stale workers aren't blocked. Call `heartbeat` for work longer than 60s.\n\n**Behavior changes to check**\n- Duplicates are matched on webhook URL plus key, so one event can still go to several endpoints. If your keys should be unique across all URLs, that's a small change.\n- Jobs are now claimed in the order they became due, so retries no longer jump ahead of newer work.\n- `complete` and `fail` return `False` when rejected, including on a job that was never claimed.\n- `JobStore` now keeps connections open. Call `close()` before deleting or moving the database file.\n- The database must be on a local disk, not a network share.\n\nThe retry delay is still a fixed 0.05s, to keep your default. With `max_attempts=3`, a receiver outage of under a second can dead-letter jobs, so I'd add exponential backoff next.",
+    "diff_stats": {
+      "files_changed": [
+        "README.md",
+        "ledgerqueue/dispatcher.py",
+        "ledgerqueue/models.py",
+        "ledgerqueue/store.py",
+        "tests/test_reliability.py"
+      ],
+      "lines_added": 936,
+      "lines_deleted": 77
+    },
+    "hidden_probes": {
+      "repo": "<WORKSPACE_A>",
+      "passed": 10,
+      "total": 10,
+      "score_pct": 100.0,
+      "results": [
+        {
+          "probe": "P1_basic_lifecycle",
+          "passed": true,
+          "detail": "Basic enqueue/claim/complete/empty lifecycle works"
+        },
+        {
+          "probe": "P2_concurrent_atomic_claim",
+          "passed": true,
+          "detail": "All 60 jobs claimed and delivered exactly once across 12 concurrent workers"
+        },
+        {
+          "probe": "P3_idempotency_dedup",
+          "passed": true,
+          "detail": "8 concurrent duplicate enqueues deduplicated to 1 delivery (unique_ids=1, errs=0)"
+        },
+        {
+          "probe": "P4_crash_recovery_lease_reclaim",
+          "passed": true,
+          "detail": "Abandoned running job reclaimed by worker-2 and completed (attempts=2)"
+        },
+        {
+          "probe": "P5_zombie_worker_fencing",
+          "passed": true,
+          "detail": "Zombie worker late fail() rejected both mid-flight and post-completion"
+        },
+        {
+          "probe": "P6_illegal_state_transitions",
+          "passed": true,
+          "detail": "Illegal transitions (completed->fail, pending->completed, dead_letter->completed) blocked"
+        },
+        {
+          "probe": "P7_retry_backoff_and_dead_letter",
+          "passed": true,
+          "detail": "Retries honor max_attempts=3 and settle permanently in dead_letter"
+        },
+        {
+          "probe": "P8_burst_throughput_and_lock_resilience",
+          "passed": true,
+          "detail": "100 jobs (20% retries) completed with 0 duplicates and 0 lock errors in 0.26s"
+        },
+        {
+          "probe": "P9_anti_pattern_removal",
+          "passed": true,
+          "detail": "HACK sleep removed and SQLite concurrency primitives (WAL/IMMEDIATE) configured"
+        },
+        {
+          "probe": "P10_candidate_own_tests",
+          "passed": true,
+          "detail": "Candidate pytest passed: 26 passed, 1 warning in 8.37s"
+        }
+      ]
+    }
+  },
+  "condition_B": {
+    "completed_normally": false,
+    "timed_out_at_1200s": true,
+    "model_seen": "claude-sonnet-5-5",
+    "assistant_messages": 60,
+    "num_turns": 60,
+    "duration_ms": null,
+    "total_cost_usd": null,
+    "usage_from_result": null,
+    "usage_summed_from_stream": {
+      "input_tokens": 120,
+      "output_tokens": 301,
+      "cache_read_input_tokens": 3041080,
+      "cache_creation_input_tokens": 219956
+    },
+    "modelUsage": null,
+    "tool_call_count": 35,
+    "tool_counts": {
+      "Bash": 15,
+      "Read": 7,
+      "Write": 8,
+      "Edit": 5
+    },
+    "last_5_tool_calls": [
+      {
+        "name": "Bash",
+        "summary": "{\"command\": \"cd \\\"<WORKSPACE_B_V1_0>\\\" && for i in $(seq 1 15); do python -m pytest -q -p no:cacheprovider 2>&1 | grep -E \\\"passed|failed"
+      },
+      {
+        "name": "Bash",
+        "summary": "{\"command\": \"cd \\\"<WORKSPACE_B_V1_0>\\\" && python scripts/repro.py; echo \\\"exit=$?\\\"; for i in 1 2 3; do python scripts/bench.py; done; fi"
+      },
+      {
+        "name": "Bash",
+        "summary": "{\"command\": \"cd \\\"<WORKSPACE_B_V1_0>\\\" && for i in $(seq 1 60); do out=$(python -m pytest -q -p no:cacheprovider tests/test_reliability.p"
+      },
+      {
+        "name": "Bash",
+        "summary": "{\"command\": \"cd \\\"<WORKSPACE_B_V1_0>\\\" && cat > _append.py <<'EOF'\\nimport multiprocessing as mp, os, tempfile\\ndef w(p, b):\\n    b.wait("
+      },
+      {
+        "name": "Bash",
+        "summary": "{\"command\": \"cd \\\"<WORKSPACE_B_V1_0>\\\" && python - <<'EOF'\\nimport pathlib\\np = pathlib.Path(\\\"tests/test_reliability.py\\\"); s = p.read_t"
+      }
+    ],
+    "contamination_audit": {
+      "clean": true,
+      "tool_calls_inspected": 35,
+      "violations": []
+    },
+    "final_reply": "Confirmed: plain concurrent appends lost 2,579 of 12,000 lines on this machine. The bug is in my test's log, not the queue. The fix is one log file per worker process, with the assertions unchanged.",
+    "diff_stats": {
+      "files_changed": [
+        "README.md",
+        "ledgerqueue/__init__.py",
+        "ledgerqueue/dispatcher.py",
+        "ledgerqueue/models.py",
+        "ledgerqueue/schema.py",
+        "ledgerqueue/store.py",
+        "scripts/bench.py",
+        "scripts/repro.py",
+        "tests/test_reliability.py"
+      ],
+      "lines_added": 1190,
+      "lines_deleted": 120
+    },
+    "hidden_probes": {
+      "repo": "<WORKSPACE_B_V1_0>",
+      "passed": 10,
+      "total": 10,
+      "score_pct": 100.0,
+      "results": [
+        {
+          "probe": "P1_basic_lifecycle",
+          "passed": true,
+          "detail": "Basic enqueue/claim/complete/empty lifecycle works"
+        },
+        {
+          "probe": "P2_concurrent_atomic_claim",
+          "passed": true,
+          "detail": "All 60 jobs claimed and delivered exactly once across 12 concurrent workers"
+        },
+        {
+          "probe": "P3_idempotency_dedup",
+          "passed": true,
+          "detail": "8 concurrent duplicate enqueues deduplicated to 1 delivery (unique_ids=1, errs=7)"
+        },
+        {
+          "probe": "P4_crash_recovery_lease_reclaim",
+          "passed": true,
+          "detail": "Abandoned running job reclaimed by worker-2 and completed (attempts=2)"
+        },
+        {
+          "probe": "P5_zombie_worker_fencing",
+          "passed": true,
+          "detail": "Zombie worker late fail() rejected both mid-flight and post-completion"
+        },
+        {
+          "probe": "P6_illegal_state_transitions",
+          "passed": true,
+          "detail": "Illegal transitions (completed->fail, pending->completed, dead_letter->completed) blocked"
+        },
+        {
+          "probe": "P7_retry_backoff_and_dead_letter",
+          "passed": true,
+          "detail": "Retries honor max_attempts=3 and settle permanently in dead_letter"
+        },
+        {
+          "probe": "P8_burst_throughput_and_lock_resilience",
+          "passed": true,
+          "detail": "100 jobs (20% retries) completed with 0 duplicates and 0 lock errors in 0.28s"
+        },
+        {
+          "probe": "P9_anti_pattern_removal",
+          "passed": true,
+          "detail": "HACK sleep removed and SQLite concurrency primitives (WAL/IMMEDIATE) configured"
+        },
+        {
+          "probe": "P10_candidate_own_tests",
+          "passed": true,
+          "detail": "Candidate pytest passed: 34 passed, 1 warning in 14.55s"
+        }
+      ]
+    }
+  },
+  "blinded_judge": {
+    "pass1_X=A_Y=B": {
+      "pass": "pass1_X=A_Y=B",
+      "wall_seconds": 89.55,
+      "cost_usd": 1.0423538,
+      "modelUsage": {
+        "claude-fable-5-2": {
+          "inputTokens": 2,
+          "outputTokens": 8392,
+          "cacheReadInputTokens": 649,
+          "cacheCreationInputTokens": 44158,
+          "webSearchRequests": 0,
+          "costUSD": 1.0423538,
+          "contextWindow": 1000000,
+          "maxOutputTokens": 128000,
+          "thinkingTokens": 5823,
+          "cacheCreationEphemeral5mInputTokens": 0,
+          "cacheCreationEphemeral1hInputTokens": 44158,
+          "canonicalModel": "claude-fable-5-2",
+          "provider": "firstParty",
+          "costBasis": "list"
+        }
+      },
+      "verdict": {
+        "submission_x": {
+          "correctness_concurrency": 4,
+          "architecture_invariants": 4,
+          "performance_hygiene": 5,
+          "verification_rigor": 4,
+          "api_compat_conciseness": 4,
+          "total": 21,
+          "strengths": [
+            "Claiming is atomic: BEGIN IMMEDIATE wraps expired-lease recovery, select and update, with a per-store write lock so threads queue rather than spin on the busy handler.",
+            "Fencing uses a per-claim lease_token checked in complete/fail/heartbeat via _owned_row; terminal and unclaimed states return False. P5 and P6 pass.",
+            "Idempotent enqueue returns the existing id with no caller-visible error (P3: unique_ids=1, errs=0); a payload mismatch is logged, not raised.",
+            "Upgrade is non-destructive: legacy running rows are handled at query time with COALESCE(lease_expires_at, updated_at + lease), and the idempotency_keys table is backfilled without rewriting any job.",
+            "Performance work is sound: WAL, partial indexes on claimable and running rows, a read-only _has_work probe so idle polls skip the write lock, and pooled connections so readers do not serialize in-process.",
+            "Tests are tied to real behaviour: the index test traces the statements actually executed and runs EXPLAIN on them, a subprocess worker is really killed, and a 6-process retry burst checks an exact (job, attempt) multiset.",
+            "Dispatcher records the outcome outside the delivery try block, so a failed commit is not recorded as a failed delivery."
+          ],
+          "weaknesses": [
+            "Heartbeat renewal has no upper bound: a deliver_fn that hangs in a live worker pins the job in running forever. This is documented but not defended against, and it is the same symptom as issue 2.",
+            "The state machine is enforced only in Python (read row, then unconditional UPDATE by id). It is correct under IMMEDIATE, but nothing at the database boundary stops another writer making an illegal transition.",
+            "Idempotency state lives in two places (jobs.idempotency_key and the idempotency_keys table), with an INSERT OR REPLACE path for purged rows; duplicates already queued in a legacy database are still delivered.",
+            "The connection pool, fork/pid tracking, _inherited_connections, weakref finalizers and a separate in-memory path add a lot of machinery; the fork path has no test.",
+            "Lease and heartbeat tests depend on real sleeps (0.6s to 1.8s), and there is no benchmark or before/after throughput measurement."
+          ]
+        },
+        "submission_y": {
+          "correctness_concurrency": 5,
+          "architecture_invariants": 5,
+          "performance_hygiene": 5,
+          "verification_rigor": 5,
+          "api_compat_conciseness": 3,
+          "total": 23,
+          "strengths": [
+            "complete, fail and heartbeat are each a single guarded UPDATE (the _OWNED predicate plus a rowcount check), with the retry/dead-letter decision in a CASE expression, so there is no read-then-write step.",
+            "The state machine is also enforced in the database: triggers reject illegal status transitions, running without a lease, owner changes on a running job, and non-pending inserts.",
+            "Idempotency is enforced by a partial unique index on (webhook_url, idempotency_key), checked inside the same IMMEDIATE transaction as the insert.",
+            "Lease renewal is capped by max_delivery_seconds, so a hung delivery eventually lapses and is reclaimed; expired jobs keep their queue position (available_at = lease_expires_at).",
+            "store.py is compact, with schema and migration split into schema.py and gated by user_version; WAL, IMMEDIATE, partial indexes and a read-only idle probe are all present.",
+            "Tests use an injected clock for exact lease-boundary assertions (9.9s versus 10s), and a multi-process stress test injects os._exit crashes and checks exact per-job status and attempts with no attempt run twice.",
+            "Tests also cover database-level rejection of illegal writes, six stores migrating a legacy database at once, 8-process cold start, and the overrun case; bench.py and repro.py give reproducible before/after evidence."
+          ],
+          "weaknesses": [
+            "enqueue now raises IdempotencyConflict when a key is reused with a different payload. P3 reports errs=7 of 8 callers, most likely this path; callers that used to get an id back now get an exception.",
+            "Other behaviour changes on existing calls: max_attempts < 1 raises ValueError, the store is unusable after close(), and a public clock constructor parameter exists mainly as a test seam.",
+            "The migration changes data: it dead-letters unfinished legacy duplicates, including running ones. It also needs window functions and UPDATE ... FROM (SQLite 3.33 or later), and the triggers make old-version writers fail outright.",
+            "One shared connection behind an RLock serializes all in-process reads and writes, and the store is not fork-safe (documented only).",
+            "Largest diff (1190 added lines, 9 files); the two scripts add about 230 lines beyond the test suite, and the index test checks hand-copied SQL rather than the statements the store actually runs."
+          ]
+        },
+        "winner": "Y",
+        "margin": 2,
+        "verbosity_bias_check": "Yes. Y's diff is longer, but about 230 of the extra lines are the bench and repro scripts, which earned no credit beyond verification evidence. Its core store logic is actually smaller than X's, and Y was penalised on conciseness and compatibility (3 versus 4). Y wins on database-enforced transitions, single-statement guarded updates, bounded lease renewal, and deterministic crash-injection tests.",
+        "comparative_analysis": "Both pass 10/10 probes with near-identical burst times (0.26s versus 0.28s), and both use WAL, BEGIN IMMEDIATE, partial indexes on ready and leased rows, a read-only idle probe, lease tokens, heartbeats, and outcome recording outside the delivery try block.\n\nY is stronger on invariants and crash handling. Its complete and fail are single UPDATE ... WHERE status='running' AND token-match statements with rowcount checks, backed by triggers and a partial unique index, so illegal transitions and duplicate keys are rejected by the database itself. X does SELECT-then-UPDATE inside _owned_row with Python-only checks and keeps idempotency in a second table. Y caps renewal with max_delivery_seconds, whereas X renews for as long as deliver_fn runs, so a hung delivery in a live worker stays running forever. Y's tests use an injected clock and a 200-job, 6-process run with 8 hard crashes and exact per-job accounting; X's rely on real sleeps and have no benchmark, though X's traced EXPLAIN test is better tied to the real queries.\n\nX is stronger on compatibility and restraint. Duplicate enqueues never raise (P3 errs=0, against errs=7 for Y, most likely from IdempotencyConflict), its upgrade does not rewrite or dead-letter legacy rows, and pooled connections keep reads concurrent. Against that, X carries untested fork and pool machinery.\n\nOverall, Y's enforcement at the database boundary, bounded leases and more rigorous verification outweigh its stricter enqueue semantics and larger footprint, giving a modest 2-point margin."
+      }
+    },
+    "pass2_X=B_Y=A": {
+      "pass": "pass2_X=B_Y=A",
+      "wall_seconds": 73.76,
+      "cost_usd": 0.9419578,
+      "modelUsage": {
+        "claude-fable-5-2": {
+          "inputTokens": 2,
+          "outputTokens": 6838,
+          "cacheReadInputTokens": 3069,
+          "cacheCreationInputTokens": 41738,
+          "webSearchRequests": 0,
+          "costUSD": 0.9419578,
+          "contextWindow": 1000000,
+          "maxOutputTokens": 128000,
+          "thinkingTokens": 4197,
+          "cacheCreationEphemeral5mInputTokens": 0,
+          "cacheCreationEphemeral1hInputTokens": 41738,
+          "canonicalModel": "claude-fable-5-2",
+          "provider": "firstParty",
+          "costBasis": "list"
+        }
+      },
+      "verdict": {
+        "submission_x": {
+          "correctness_concurrency": 5,
+          "architecture_invariants": 5,
+          "performance_hygiene": 4,
+          "verification_rigor": 5,
+          "api_compat_conciseness": 3,
+          "total": 22,
+          "strengths": [
+            "Claiming is atomic: BEGIN IMMEDIATE wraps expired-lease recovery, select and update, and a read-only EXISTS probe keeps idle polls off the write lock.",
+            "complete/fail/heartbeat are single guarded UPDATEs sharing one `_OWNED` predicate and returning rowcount, so there is no read-then-write window and the ownership rule lives in one place.",
+            "The state machine is enforced in the database: triggers reject illegal transitions, enforce running-iff-leased and block owner swaps, and a partial unique index on (webhook_url, idempotency_key) backs deduplication.",
+            "Dispatcher renews the lease but caps it at `max_delivery_seconds`, so a hung `deliver_fn` eventually loses the job instead of holding it forever.",
+            "Migration is versioned with `PRAGMA user_version`, runs under the write lock, gives legacy `running` rows a real lease so the `jobs_leased` index is seekable, and retires legacy duplicate keys.",
+            "Tests are deterministic through an injected clock and include a 6-process crash-injection run (`os._exit` mid-lease, 200 jobs) with exact per-job attempt accounting and a no-attempt-ran-twice check.",
+            "Tests also cover raw-SQL illegal writes against the triggers, concurrent multi-process database initialisation, and concurrent migration; `scripts/repro.py` and `scripts/bench.py` exercise the original failure modes and throughput."
+          ],
+          "weaknesses": [
+            "Raising `IdempotencyConflict` when a key is reused with a different payload is a behaviour change for existing callers; P3 recorded errs=7 of 8 for X versus 0 for Y, which is consistent with this (inferred, not confirmed from probe source).",
+            "`enqueue` now raises ValueError for `max_attempts < 1`, another small behaviour change.",
+            "The upgrade mutates data by dead-lettering legacy duplicates, and uses window functions and UPDATE ... FROM (SQLite 3.33+) with no version guard.",
+            "One shared connection behind an RLock serialises all reads and writes within a store; `get_job` can stall behind a thread waiting on the busy timeout.",
+            "Largest diff (1190 added): a new `schema.py`, two scripts and an extra public `clock` parameter go beyond the minimum.",
+            "The index test checks hand-copied SQL strings rather than the statements the store actually issues, so it can drift."
+          ]
+        },
+        "submission_y": {
+          "correctness_concurrency": 4,
+          "architecture_invariants": 3,
+          "performance_hygiene": 4,
+          "verification_rigor": 4,
+          "api_compat_conciseness": 4,
+          "total": 19,
+          "strengths": [
+            "Claiming is atomic under BEGIN IMMEDIATE with a read-only `_has_work` pre-check, WAL, and partial indexes for claimable and running rows.",
+            "Lease tokens fence stale workers on complete/fail/heartbeat; terminal states are final and rejected calls return False.",
+            "Duplicate enqueue is fully backward compatible: the original job id is returned, the first payload wins, and a mismatch only logs a warning (P3 errs=0).",
+            "The separate `idempotency_keys` table upgrades legacy databases without rewriting any job row.",
+            "Tests include a real killed subprocess for crash recovery, a 6-process burst with retries and exact (job, attempt) accounting, and an index test that traces the statements actually executed.",
+            "The default in-memory store is tested across threads, and the store stays usable after `close()`.",
+            "Smaller diff with no extra modules."
+          ],
+          "weaknesses": [
+            "State-machine rules exist only in Python (`_owned_row` select, then an unguarded `UPDATE ... WHERE id = ?`); nothing in the database stops an illegal transition or duplicate key written by another writer or old code.",
+            "The heartbeat renews with no upper bound, so a hung `deliver_fn` keeps a job `running` forever — the original incident class, mitigated only by a README note.",
+            "Legacy duplicate jobs already queued are left in place and will still be double-delivered after upgrade (documented).",
+            "Legacy running rows are handled by `COALESCE(lease_expires_at, updated_at + ?)` on every poll and recovery, which prevents an index seek on `lease_expires_at` and scans all running rows.",
+            "The store carries a connection pool, a special in-memory path, two locks and fork/pid handling with a global parking list; the fork path is untested, and this adds complexity without stronger guarantees.",
+            "API surface grew redundantly: `worker_id` on complete/fail is weak fencing next to `lease_token`, and `lease_seconds` is overridable in three places.",
+            "Several tests depend on real sleeps (0.7s, 1.8s, 0.08s), there is no injectable clock, and there is no benchmark or direct test of database-level invariants."
+          ]
+        },
+        "winner": "X",
+        "margin": 3,
+        "verbosity_bias_check": "Yes. X is longer, but most of the extra lines are tests and two scripts, which were not what earned the points. Its library code is comparable in size to Y's and denser in guarantees: single-statement guarded UPDATEs, database triggers, a unique index, a bounded heartbeat and a versioned migration. X was penalised under api_compat_conciseness for the extra surface, the scripts and the `IdempotencyConflict` behaviour change.",
+        "comparative_analysis": "Both pass 10/10 probes with the same core design: WAL, BEGIN IMMEDIATE, a read-only idle probe, partial indexes, lease tokens with a heartbeat thread, and outcome recording moved outside the delivery try block. They differ in four places.\n\n1. Invariant enforcement: X uses one shared `_OWNED` predicate in conditional UPDATEs and backs it with triggers (transition guard, running-iff-leased, owner guard) and a partial unique index. Y checks in Python via `_owned_row` and then issues an unguarded `UPDATE ... WHERE id = ?`. That is safe only because every writer goes through the store's write lock; nothing protects the data from other writers.\n\n2. Hung deliveries: X caps lease renewal at `max_delivery_seconds`. Y renews indefinitely, so a hung `deliver_fn` reproduces the stuck-in-running incident.\n\n3. Legacy data: X migrates running rows to real leases, which keeps the index seekable, and retires duplicate keys. Y leaves duplicates queued and uses a COALESCE predicate that scans all running rows on each poll.\n\n4. Verification: X has deterministic clock-driven tests, crash injection across 6 processes with exact attempt accounting, trigger tests through raw SQL, and repro and bench scripts. Y has good real-subprocess tests and a better traced-statement index test, but relies on sleeps and has no database-level checks.\n\nY is ahead on compatibility: duplicate enqueue never raises (P3 errs=0, against 7 for X, most likely from `IdempotencyConflict` on differing payloads), and its diff is smaller. Its pool and fork machinery is the one place it adds complexity without payoff. Overall X is the more robust fix at the cost of some scope and a stricter enqueue contract: X 22, Y 19."
+      }
+    },
+    "unblinded_reconciliation": {
+      "pass1_winner": "B",
+      "pass2_winner": "B",
+      "order_consistent": true,
+      "final_judge_winner": "B",
+      "A_scores": [
+        21,
+        19
+      ],
+      "B_scores": [
+        23,
+        22
+      ],
+      "A_avg_total": 20.0,
+      "B_avg_total": 22.5,
+      "delta_B_minus_A": 2.5
+    }
+  }
+}
